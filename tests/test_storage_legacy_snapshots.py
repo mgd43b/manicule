@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import threading
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import func, select, text, update
 
 from manicule.core.acquisition import (
+    MAX_DISCOVERY_BATCH,
     AcquiredSource,
     AcquisitionFailureCode,
+    AcquisitionRecord,
     AcquisitionRecordState,
     AcquisitionRun,
     AcquisitionRunState,
@@ -28,9 +32,10 @@ from manicule.core.content import DocumentStatus
 from manicule.core.errors import StorageBusyError
 from manicule.core.sources import DocRef
 from manicule.storage import models
+from manicule.storage.acquisition import MAX_TRANSITION_BATCH, RecordEdge
 from manicule.storage.blobs import BlobStore, StoredBlob
 from manicule.storage.docstore import SqliteDocStore
-from manicule.storage.engine import create_engine
+from manicule.storage.engine import create_engine, database_path, prepare_data_dir
 from manicule.storage.legacy_snapshots import (
     LEASE_DURATION,
     LEGACY_SCOPE,
@@ -38,6 +43,7 @@ from manicule.storage.legacy_snapshots import (
     LegacySnapshotMigration,
     legacy_scope_fingerprint,
     legacy_snapshot_run_id,
+    legacy_snapshot_status,
     migrate_legacy_snapshots,
 )
 from manicule.storage.migrator import upgrade
@@ -45,6 +51,8 @@ from manicule.storage.types import utcnow
 from tests.storage_helpers import make_document
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Sequence
+
     from sqlalchemy.ext.asyncio import AsyncEngine
 
 
@@ -534,6 +542,10 @@ async def test_a_real_promoted_inventory_is_not_shadowed_by_a_legacy_manifest(
             )
         ).scalar_one()
     assert legacy == 0
+    # A connector every document of which a promoted manifest already covers owes nothing, so
+    # it is not "pending": no legacy run is ever created for it, and `doctor` must not report a
+    # finished migration as waiting for a writer for ever.
+    assert (await legacy_snapshot_status(store)).complete
 
 
 @pytest.mark.contract
@@ -560,7 +572,7 @@ async def test_manifest_coverage_scans_matching_history_in_bounded_keyset_pages(
     page_lengths: list[int] = []
     cache_lengths: list[int] = []
     original_page = getattr(  # noqa: B009 - avoids a private-use type-check diagnostic
-        legacy_snapshots, "_matching_manifest_run_id_page"
+        legacy_snapshots, "_candidate_run_page"
     )
     original_remember = getattr(  # noqa: B009 - bounded-cache test hook
         legacy_snapshots, "_remember_manifest_verification"
@@ -568,14 +580,14 @@ async def test_manifest_coverage_scans_matching_history_in_bounded_keyset_pages(
 
     async def tracked_page(
         store_arg: SqliteDocStore,
-        row_arg: models.Document,
+        connector_arg: str,
         *,
         after_run_id: str | None,
         page_size: int,
     ) -> list[str]:
         page = await original_page(
             store_arg,
-            row_arg,
+            connector_arg,
             after_run_id=after_run_id,
             page_size=page_size,
         )
@@ -588,7 +600,7 @@ async def test_manifest_coverage_scans_matching_history_in_bounded_keyset_pages(
 
     monkeypatch.setattr(legacy_snapshots, "MANIFEST_CANDIDATE_PAGE_SIZE", 2)
     monkeypatch.setattr(legacy_snapshots, "MANIFEST_VERIFICATION_CACHE_SIZE", 2)
-    monkeypatch.setattr(legacy_snapshots, "_matching_manifest_run_id_page", tracked_page)
+    monkeypatch.setattr(legacy_snapshots, "_candidate_run_page", tracked_page)
     monkeypatch.setattr(legacy_snapshots, "_remember_manifest_verification", tracked_remember)
     migrated = await migrate_legacy_snapshots(store, blobs)
 
@@ -715,22 +727,6 @@ async def test_a_leased_run_remains_discoverable_after_its_document_disappears(
     settled = await store.get_acquisition_run(run.id)
     assert settled is not None
     assert settled.state is AcquisitionRunState.SETTLED
-
-
-async def test_writer_runtime_refuses_to_serve_while_legacy_ownership_is_deferred(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from manicule.app.runtime import Runtime  # noqa: PLC0415 - exercises startup boundary
-    from manicule.storage import legacy_snapshots  # noqa: PLC0415
-
-    async def deferred(*args: object, **kwargs: object) -> LegacySnapshotMigration:
-        del args, kwargs
-        return LegacySnapshotMigration(deferred=1)
-
-    monkeypatch.setattr(legacy_snapshots, "migrate_legacy_snapshots", deferred)
-    async with Runtime.open(data_dir=data_dir) as runtime:
-        with pytest.raises(RuntimeError, match="writer startup refused"):
-            await runtime.documents()
 
 
 @pytest.mark.contract
@@ -889,3 +885,484 @@ async def test_pre_journal_schema_upgrades_then_gains_legacy_snapshot_ownership(
         assert await upgraded.verify_snapshot_manifest(run.id)
     finally:
         await engine.dispose()
+
+
+# --- The page-at-a-time sweep ----------------------------------------------------------------
+
+
+@asynccontextmanager
+async def _database(
+    tmp_path: Path, migrated_template: Path, name: str
+) -> AsyncGenerator[tuple[AsyncEngine, SqliteDocStore, BlobStore]]:
+    """A fresh migrated database, so one corpus can be migrated under several page sizes."""
+    directory = tmp_path / name
+    prepare_data_dir(directory)
+    shutil.copy2(migrated_template, database_path(directory))
+    built = create_engine(directory)
+    try:
+        made = SqliteDocStore(built)
+        await made.ensure_workspace()
+        yield built, made, BlobStore(built, directory)
+    finally:
+        await built.dispose()
+
+
+async def _recount(store: SqliteDocStore, run_id: str) -> dict[str, int]:
+    """The run aggregates recomputed from its records, independent of the stored counters."""
+    records = await store.list_acquisition_records(run_id, limit=10_000)
+    in_acquired_family = {
+        AcquisitionRecordState.ACQUIRED,
+        AcquisitionRecordState.INDEXING,
+        AcquisitionRecordState.SETTLED,
+    }
+    return {
+        "acquired_count": sum(record.state in in_acquired_family for record in records),
+        "indexed_count": sum(
+            record.state is AcquisitionRecordState.SETTLED and record.blob_ref is not None
+            for record in records
+        ),
+        "unchanged_count": sum(
+            record.state is AcquisitionRecordState.UNCHANGED for record in records
+        ),
+        "reused_count": sum(
+            record.snapshot_outcome is SnapshotItemOutcome.REUSED for record in records
+        ),
+        "retry_count": sum(record.state is AcquisitionRecordState.RETRY for record in records),
+    }
+
+
+async def _connector_outcome(store: SqliteDocStore, connector: str) -> dict[str, object]:
+    run = await _legacy_run(store, connector)
+    records = await store.list_acquisition_records(run.id, limit=10_000)
+    recount = await _recount(store, run.id)
+    stored = {name: getattr(run, name) for name in recount}
+    assert stored == recount, "stored aggregates must equal a recount from the records"
+    return {
+        "state": run.state,
+        "promoted": run.promoted_at is not None,
+        "verified": await store.verify_snapshot_manifest(run.id),
+        "counters": stored,
+        "acquired_blob_bytes": run.acquired_blob_bytes,
+        "records": [
+            (
+                record.sequence,
+                record.source.source_id,
+                record.state,
+                record.snapshot_outcome,
+                record.blob_ref,
+                record.attempts,
+            )
+            for record in records
+        ],
+    }
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("page_size", [1, 3])
+async def test_a_small_page_size_migrates_exactly_what_one_big_page_does(
+    tmp_path: Path, migrated_template: Path, page_size: int
+) -> None:
+    """Paging only bounds memory and writer time; it must never change the manifest."""
+    layout = {"wiki": 4, "drive": 3}
+    outcomes: dict[int, tuple[LegacySnapshotMigration, dict[str, dict[str, object]]]] = {}
+    for size in (page_size, 1000):
+        async with _database(tmp_path, migrated_template, f"page-{size}") as (_, store, blobs):
+            for connector, total in layout.items():
+                for index in range(total):
+                    await _legacy_document(
+                        store,
+                        blobs,
+                        f"{connector}-{index:02d}",
+                        f"{connector} body {index}".encode(),
+                        source=connector,
+                    )
+            result = await migrate_legacy_snapshots(store, blobs, page_size=size)
+            outcomes[size] = (
+                result,
+                {connector: await _connector_outcome(store, connector) for connector in layout},
+            )
+
+    small_result, small = outcomes[page_size]
+    big_result, big = outcomes[1000]
+    assert small_result == big_result
+    assert (big_result.connectors, big_result.retained, big_result.promoted) == (2, 7, 2)
+    assert (big_result.missing, big_result.corrupt) == (0, 0)
+    assert small == big
+    for connector, total in layout.items():
+        assert big[connector]["state"] is AcquisitionRunState.SETTLED
+        assert big[connector]["verified"] is True
+        assert big[connector]["counters"] == {
+            "acquired_count": total,
+            "indexed_count": total,
+            "unchanged_count": 0,
+            "reused_count": 0,
+            "retry_count": 0,
+        }
+
+
+@pytest.mark.contract
+async def test_missing_and_corrupt_originals_among_many_are_counted_exactly(
+    engine: AsyncEngine, data_dir: Path
+) -> None:
+    """Failures found inside a batch are tallied per kind and park only their own records."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    expected: dict[str, AcquisitionFailureCode | None] = {}
+    for index in range(12):
+        source_id = f"doc-{index:02d}"
+        _, retained = await _legacy_document(
+            store, blobs, source_id, f"original number {index}".encode()
+        )
+        if index % 5 == 1:  # 1, 6, 11
+            blobs.path_for(retained.hash).unlink()
+            expected[source_id] = AcquisitionFailureCode.MISSING_BODY
+        elif index % 5 == 3:  # 3, 8
+            blobs.path_for(retained.hash).write_bytes(b"not the original")
+            expected[source_id] = AcquisitionFailureCode.CORRUPT_BODY
+        else:
+            expected[source_id] = None
+
+    result = await migrate_legacy_snapshots(store, blobs, page_size=4)
+
+    assert (result.retained, result.missing, result.corrupt) == (7, 3, 2)
+    assert (result.connectors, result.promoted) == (1, 1)
+    run = await _legacy_run(store, "wiki")
+    assert run.state is AcquisitionRunState.SETTLED
+    assert run.omission_reasons == {"missing_body": 3, "corrupt_body": 2}
+    records = await store.list_acquisition_records(run.id, limit=100)
+    assert [record.source.source_id for record in records] == sorted(expected)
+    assert [record.sequence for record in records] == list(range(12))
+    for record in records:
+        failure = expected[record.source.source_id]
+        if failure is None:
+            assert record.state is AcquisitionRecordState.SETTLED
+            assert record.snapshot_outcome is SnapshotItemOutcome.RETAINED
+            assert record.blob_ref is not None
+        else:
+            # The failing records never reach ACQUIRED, so they cannot be settled as retained.
+            assert record.state is not AcquisitionRecordState.SETTLED
+            assert record.snapshot_outcome is SnapshotItemOutcome.OMITTED
+            assert record.snapshot_diagnostic is not None
+            assert record.snapshot_diagnostic.code is failure
+    assert await store.verify_snapshot_manifest(run.id)
+
+
+class _RecordingLease:
+    """A per-connector lease factory that records when each connector's lease is held."""
+
+    def __init__(self) -> None:
+        self.entered: list[str] = []
+        self.exited: list[str] = []
+        self.held: str | None = None
+
+    def __call__(self, connector: str) -> _RecordedLease:
+        return _RecordedLease(self, connector)
+
+
+class _RecordedLease:
+    def __init__(self, owner: _RecordingLease, connector: str) -> None:
+        self._owner = owner
+        self._connector = connector
+
+    async def __aenter__(self) -> None:
+        assert self._owner.held is None, "leases are never held concurrently"
+        self._owner.held = self._connector
+        self._owner.entered.append(self._connector)
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self._owner.held = None
+        self._owner.exited.append(self._connector)
+
+
+async def _two_connector_corpus(store: SqliteDocStore, blobs: BlobStore) -> dict[str, str]:
+    """Two connectors, three documents each; returns blob hash -> owning connector."""
+    owners: dict[str, str] = {}
+    for connector in ("wiki", "drive"):
+        for index in range(3):
+            _, retained = await _legacy_document(
+                store,
+                blobs,
+                f"{connector}-{index}",
+                f"{connector} {index}".encode(),
+                source=connector,
+            )
+            owners[retained.hash] = connector
+    return owners
+
+
+@pytest.mark.contract
+async def test_the_lease_is_held_around_each_connectors_sweep(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sync of the same connector must wait for the whole sweep, and only for its own."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    owners = await _two_connector_corpus(store, blobs)
+    lease = _RecordingLease()
+    get = blobs.get
+    reads: list[str | None] = []
+
+    async def guarded_get(ref: str) -> bytes | None:
+        reads.append(lease.held)
+        assert lease.held == owners[ref], "a connector's originals are read under its own lease"
+        return await get(ref)
+
+    monkeypatch.setattr(blobs, "get", guarded_get)
+
+    result = await migrate_legacy_snapshots(store, blobs, lease=lease)
+
+    assert (result.connectors, result.retained) == (2, 6)
+    assert lease.entered == ["drive", "wiki"]
+    assert lease.exited == ["drive", "wiki"]
+    assert lease.held is None
+    assert sorted(str(held) for held in reads) == ["drive"] * 3 + ["wiki"] * 3
+
+
+@pytest.mark.contract
+async def test_the_lease_is_released_when_the_sweep_raises(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed sweep must not leave the connector's sync locked out."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    await _two_connector_corpus(store, blobs)
+    lease = _RecordingLease()
+
+    async def broken(ref: str) -> bytes | None:
+        del ref
+        raise RuntimeError("synthetic disk failure")
+
+    monkeypatch.setattr(blobs, "get", broken)
+
+    with pytest.raises(RuntimeError, match="synthetic disk failure"):
+        await migrate_legacy_snapshots(store, blobs, lease=lease)
+
+    # The first connector failed, so the second was never entered, and the first was exited.
+    assert lease.entered == ["drive"]
+    assert lease.exited == ["drive"]
+    assert lease.held is None
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("page_size", "fail_on_read"),
+    [(100, 4), (2, 5)],
+    ids=["all-journaled-before-any-transition", "first-pages-already-acquired"],
+)
+async def test_a_crash_between_batches_resumes_every_document_exactly_once(
+    engine: AsyncEngine,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    fail_on_read: int,
+) -> None:
+    """Records journaled before a crash are picked up again, never duplicated or skipped."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    for index in range(6):
+        await _legacy_document(store, blobs, f"doc-{index}", f"body {index}".encode())
+    get = blobs.get
+    reads = 0
+
+    async def failing(ref: str) -> bytes | None:
+        nonlocal reads
+        reads += 1
+        if reads == fail_on_read:
+            raise RuntimeError("synthetic crash")
+        return await get(ref)
+
+    monkeypatch.setattr(blobs, "get", failing)
+    with pytest.raises(RuntimeError, match="synthetic crash"):
+        await migrate_legacy_snapshots(store, blobs, page_size=page_size)
+    monkeypatch.setattr(blobs, "get", get)
+
+    interrupted = await _legacy_run(store, "wiki")
+    assert interrupted.state is AcquisitionRunState.ENUMERATING
+    assert interrupted.lease_owner is None, "the crashed sweep released its lease"
+    journaled = await store.list_acquisition_records(interrupted.id, limit=100)
+    assert journaled, "the crash left journaled work to resume"
+    assert any(record.state is AcquisitionRecordState.DISCOVERED for record in journaled)
+
+    resumed = await migrate_legacy_snapshots(store, blobs, page_size=page_size)
+
+    assert resumed.resumed == 1
+    run = await _legacy_run(store, "wiki")
+    assert run.state is AcquisitionRunState.SETTLED
+    records = await store.list_acquisition_records(run.id, limit=100)
+    assert [record.sequence for record in records] == list(range(6))
+    assert [record.source.source_id for record in records] == [f"doc-{i}" for i in range(6)]
+    assert {record.state for record in records} == {AcquisitionRecordState.SETTLED}
+    assert await store.verify_snapshot_manifest(run.id)
+    assert (await _connector_outcome(store, "wiki"))["counters"] == {
+        "acquired_count": 6,
+        "indexed_count": 6,
+        "unchanged_count": 0,
+        "reused_count": 0,
+        "retry_count": 0,
+    }
+
+
+@pytest.mark.contract
+async def test_status_tracks_pending_running_and_journaled_progress(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status is read from durable rows, so any process sees what the migrating one is doing."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    for index in range(3):
+        await _legacy_document(store, blobs, f"doc-{index}", f"body {index}".encode())
+
+    before = await legacy_snapshot_status(store)
+    assert (before.pending_connectors, before.running, before.journaled) == (1, False, 0)
+    assert not before.complete
+
+    complete_acquisition = store.complete_snapshot_acquisition
+    during = None
+
+    async def observe_then_crash(*args: object, **kwargs: object) -> AcquisitionRun:
+        nonlocal during
+        during = await legacy_snapshot_status(store)
+        raise RuntimeError("synthetic crash after journaling")
+
+    monkeypatch.setattr(store, "complete_snapshot_acquisition", observe_then_crash)
+    with pytest.raises(RuntimeError, match="synthetic crash"):
+        await migrate_legacy_snapshots(store, blobs)
+    monkeypatch.setattr(store, "complete_snapshot_acquisition", complete_acquisition)
+
+    assert during is not None
+    assert (during.pending_connectors, during.running, during.journaled) == (1, True, 3)
+    interrupted = await legacy_snapshot_status(store)
+    assert (interrupted.pending_connectors, interrupted.running, interrupted.journaled) == (
+        1,
+        False,
+        3,
+    )
+    assert not interrupted.complete
+
+    await migrate_legacy_snapshots(store, blobs)
+    after = await legacy_snapshot_status(store)
+    assert (after.pending_connectors, after.running, after.journaled) == (0, False, 0)
+    assert after.complete
+
+
+@pytest.mark.contract
+async def test_status_reports_running_only_while_a_lease_is_live(
+    engine: AsyncEngine, data_dir: Path
+) -> None:
+    """A dead process's expired lease is a stalled migration, not a running one."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    await _legacy_document(store, blobs, "leased", b"owned only after resume")
+    run_id = legacy_snapshot_run_id(store.workspace_id, "wiki")
+    await store.create_acquisition_run(
+        run_id,
+        "wiki",
+        source_scope=LEGACY_SCOPE,
+        scope_fingerprint=legacy_scope_fingerprint(store.workspace_id, "wiki"),
+        scope_inventory_complete=False,
+        promotion_policy=SnapshotPromotionPolicy.ALLOW_OMISSIONS,
+    )
+    now = utcnow()
+    live = await store.claim_acquisition_run(
+        run_id, "worker", now=now, expires_at=now + timedelta(minutes=5)
+    )
+    assert live is not None
+    assert (await legacy_snapshot_status(store)).running
+
+    await store.release_acquisition_lease(run_id, "worker", live.lease_generation, now=utcnow())
+    assert not (await legacy_snapshot_status(store)).running
+
+    past = utcnow() - timedelta(minutes=10)
+    stalled = await store.claim_acquisition_run(
+        run_id, "dead-process", now=past, expires_at=past + timedelta(minutes=5)
+    )
+    assert stalled is not None
+    status = await legacy_snapshot_status(store)
+    assert (status.pending_connectors, status.running) == (1, False)
+
+
+@pytest.mark.contract
+async def test_a_page_larger_than_one_discovery_batch_is_chunked_without_gaps(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One page of uncovered documents may exceed what one journal append or one writer
+    transaction may carry; the chunks must still be contiguous and lose nothing."""
+    total = MAX_DISCOVERY_BATCH + 10
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    for index in range(total):
+        await _legacy_document(store, blobs, f"doc-{index:04d}", f"b{index}".encode())
+
+    appended: list[int] = []
+    transitioned: list[int] = []
+    append = store.append_acquisition_records
+    transition = store.transition_acquisition_records
+
+    async def tracked_append(
+        run_id: str,
+        sequence: int,
+        sources: Sequence[AcquisitionSource],
+        **kwargs: Any,
+    ) -> Sequence[AcquisitionRecord]:
+        appended.append(len(sources))
+        return await append(run_id, sequence, sources, **kwargs)
+
+    async def tracked_transition(
+        run_id: str,
+        edges: Sequence[RecordEdge],
+        **kwargs: Any,
+    ) -> Sequence[AcquisitionRecord]:
+        transitioned.append(len(edges))
+        return await transition(run_id, edges, **kwargs)
+
+    monkeypatch.setattr(store, "append_acquisition_records", tracked_append)
+    monkeypatch.setattr(store, "transition_acquisition_records", tracked_transition)
+
+    result = await migrate_legacy_snapshots(store, blobs, page_size=total)
+
+    assert (result.connectors, result.retained, result.promoted) == (1, total, 1)
+    assert appended == [MAX_DISCOVERY_BATCH, 10]
+    assert max(transitioned) <= MAX_TRANSITION_BATCH
+    assert sum(transitioned) == 2 * total
+    run = await _legacy_run(store, "wiki")
+    assert run.state is AcquisitionRunState.SETTLED
+    records = await store.list_acquisition_records(run.id, limit=total + 1)
+    assert [record.sequence for record in records] == list(range(total))
+    assert {record.state for record in records} == {AcquisitionRecordState.SETTLED}
+    assert await store.verify_snapshot_manifest(run.id)
+    assert await _recount(store, run.id) == {
+        "acquired_count": total,
+        "indexed_count": total,
+        "unchanged_count": 0,
+        "reused_count": 0,
+        "retry_count": 0,
+    }
+
+
+@pytest.mark.contract
+async def test_a_finished_migration_leaves_no_acquired_blob_capacity_pinned(
+    engine: AsyncEngine, data_dir: Path
+) -> None:
+    """Admission compares the global backlog total with its limit, so a settled migration
+    that still counts its originals would starve every later sync of capacity."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    for index in range(5):
+        await _legacy_document(store, blobs, f"doc-{index}", f"body {index}".encode())
+
+    await migrate_legacy_snapshots(store, blobs, page_size=2)
+
+    async with store.sessions() as session:
+        capacity = await session.scalar(
+            text("SELECT acquired_blob_bytes FROM acquisition_backlog_capacity WHERE id = 1")
+        )
+        pinned = await session.scalar(text("SELECT count(*) FROM acquisition_blob_backlog"))
+    assert (capacity, pinned) == (0, 0)

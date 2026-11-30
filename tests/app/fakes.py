@@ -11,6 +11,7 @@ not to be asked a cross-tenant question.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -97,6 +98,7 @@ from manicule.ingest.reindex import (
 from manicule.ingest.sweeps import SweepResult
 from manicule.retrieval.retriever import RetrievalResult
 from manicule.retrieval.spanning import WorkspaceLeg
+from manicule.storage.legacy_snapshots import LegacySnapshotMigration
 from manicule.storage.organization import normalize_name
 from manicule.storage.vector_migration import VectorMigration
 
@@ -970,6 +972,16 @@ class FakeIngestion:
     reembed_runs: dict[str, ReembedRun] = field(default_factory=dict[str, ReembedRun])
     reembed_recoveries: int = 0
     reembed_recovery_outcome: ReembedRecovery | None = None
+    legacy_migrations: int = 0
+    """How many times a migration pass was started, whether or not it finished."""
+    legacy_migration_results: list[LegacySnapshotMigration | BaseException] = field(
+        default_factory=list[LegacySnapshotMigration | BaseException]
+    )
+    """Consumed one per call, first to last: a result is returned, an exception is raised. Once
+    empty, every call returns an empty (nothing left to do) result."""
+    legacy_migration_gate: asyncio.Event | None = None
+    """When set, a call blocks on it after being counted, which is how a test holds the
+    migration open mid-run."""
     imported: list[Path] = field(default_factory=list[Path])
     connectors: dict[str, object] = field(default_factory=dict[str, object])
     snapshot: AcquisitionRun | None = None
@@ -1289,6 +1301,17 @@ class FakeIngestion:
     async def reembed_recover_pending(self) -> ReembedRecovery:
         self.reembed_recoveries += 1
         return self.reembed_recovery_outcome or ReembedRecovery(recovered=len(self.reembed_runs))
+
+    async def migrate_legacy_snapshots(self) -> LegacySnapshotMigration:
+        self.legacy_migrations += 1
+        if self.legacy_migration_gate is not None:
+            await self.legacy_migration_gate.wait()
+        if not self.legacy_migration_results:
+            return LegacySnapshotMigration()
+        outcome = self.legacy_migration_results.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     async def reparse_stale(self, *, batch: int, dry_run: bool = False) -> StaleSweep:
         self.sweeps.append((batch, dry_run))

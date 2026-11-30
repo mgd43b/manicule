@@ -50,7 +50,9 @@ from manicule.core.ids import content_hash
 from manicule.core.sources import DocRef
 from manicule.ingest.middleware import MiddlewareRunner
 from manicule.ingest.pipeline import IngestPipeline
+from manicule.ingest.reembed import ReembedRecovery
 from manicule.ingest.workers import InProcessRunner
+from manicule.storage.legacy_snapshots import LegacySnapshotMigration
 from tests.api.live import serving
 from tests.app.fakes import FakeBackend
 from tests.fakes import MEDIA_TYPE, HashEmbedder
@@ -110,6 +112,22 @@ class PipelineIngestion:
 
     async def connector(self, name: str) -> Connector:
         return self.connectors[name]
+
+    async def reembed_recover_pending(self) -> ReembedRecovery:
+        """The scheduler's startup recovery: nothing to recover over a fixed set of connectors.
+
+        Missing, it failed the scheduler's startup task with an ``AttributeError`` nobody
+        retrieved, which these tests never noticed because nothing read that task's result.
+        """
+        return ReembedRecovery()
+
+    async def migrate_legacy_snapshots(self) -> LegacySnapshotMigration:
+        """The scheduler's startup migration: nothing to migrate, and so nothing to retry.
+
+        It matters that this *returns*. A migration that fails is retried after a sleep, and
+        these tests drive the scheduler's injected sleep, so a failing one would take turns at it.
+        """
+        return LegacySnapshotMigration()
 
 
 def served(

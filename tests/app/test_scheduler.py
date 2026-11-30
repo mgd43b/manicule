@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from manicule.app.served import RECONCILE_POLL_S, Scheduler, SchedulerConfiguration
+from manicule.app.served import (
+    LEGACY_MIGRATION_FAILURE_RETRY_S,
+    LEGACY_MIGRATION_RETRY_S,
+    RECONCILE_POLL_S,
+    Scheduler,
+    SchedulerConfiguration,
+)
 from manicule.app.service import ApplicationService
 from manicule.config.settings import ConnectorSettings
 from manicule.connectors.errors import ConnectorError, SessionMissingError
@@ -24,10 +30,11 @@ from manicule.ingest.pipeline import RunReport
 from manicule.ingest.reconcile import LAST_RECONCILE_KEY, PROPOSED_DELETION_KEY, Reconciliation
 from manicule.ingest.reembed import ReembedRecovery
 from manicule.ingest.sweeps import SweepResult
+from manicule.storage.legacy_snapshots import LegacySnapshotMigration
 from tests.app.fakes import FakeBackend, FakeIngestion, make_document
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 
 class Clock:
@@ -50,6 +57,10 @@ class Clock:
         # One release per round: cleared here so the next loop iteration blocks again rather
         # than spinning, which is what makes "exactly one tick" a thing a test can ask for.
         self._release.clear()
+
+    def release(self) -> None:
+        """Let a waiting loop go without waiting for it to sleep again (it may be finished)."""
+        self._release.set()
 
     async def tick(self) -> None:
         """Let a waiting loop run once, and return only when it is asleep again.
@@ -387,6 +398,157 @@ async def test_reembedding_recovery_reports_isolated_failures_without_run_ids() 
         assert scheduler.reembedding.failures == 1
         assert scheduler.reembedding.last_error_type == "ReembedValidationError"
         assert "run" not in scheduler.reembedding.last_error_type.lower()
+    finally:
+        await scheduler.aclose()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    """Yield to the loop until ``condition`` holds; fail on a timeout rather than hang."""
+
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    msg = "the condition never became true"
+    raise AssertionError(msg)
+
+
+def _no_migration_task_running() -> bool:
+    return all(task.get_name() != "migrate:legacy-snapshots" for task in asyncio.all_tasks())
+
+
+async def test_startup_runs_the_legacy_ownership_migration_as_an_inspectable_job() -> None:
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_results = [LegacySnapshotMigration(connectors=2, promoted=5)]
+    scheduler = Scheduler(service, {})
+
+    scheduler.start()
+    try:
+        await _until(lambda: scheduler.legacy_migration.complete)
+        record = scheduler.legacy_migration
+        assert (record.connectors, record.promoted) == (2, 5)
+        assert (record.waits, record.failures, record.last_error_type) == (0, 0, "")
+        assert record.running is False
+        assert ingestion.legacy_migrations == 1
+    finally:
+        await scheduler.aclose()
+
+
+async def test_a_deferred_legacy_migration_waits_and_retries_until_the_lease_clears(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_results = [
+        LegacySnapshotMigration(connectors=1, deferred=1),
+        LegacySnapshotMigration(connectors=1, deferred=1),
+        LegacySnapshotMigration(connectors=2, promoted=7),
+    ]
+    clock = Clock()
+    scheduler = Scheduler(service, {}, sleep=clock.sleep)
+
+    scheduler.start()
+    try:
+        await asyncio.wait_for(clock.arrived.wait(), timeout=5)
+        record = scheduler.legacy_migration
+        assert (record.waits, record.complete, record.running) == (1, False, False)
+        assert clock.asked == [LEGACY_MIGRATION_RETRY_S]
+
+        await clock.tick()
+        assert (record.waits, record.complete) == (2, False)
+        assert clock.asked == [LEGACY_MIGRATION_RETRY_S] * 2
+
+        clock.release()
+        await _until(lambda: record.complete)
+        assert ingestion.legacy_migrations == 3
+        assert record.waits == 2
+        assert record.connectors == 4
+        assert record.promoted == 7
+        assert record.running is False
+        # Said once for the whole wait, not once per retry.
+        assert capsys.readouterr().err.count("migration lease") == 1
+    finally:
+        await scheduler.aclose()
+
+
+async def test_a_failed_legacy_migration_is_recorded_by_type_and_retried(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_results = [
+        OSError("/secret/path/blob.bin is unreadable"),
+        RuntimeError("driver exploded for /secret/path"),
+        LegacySnapshotMigration(connectors=1, promoted=1),
+    ]
+    clock = Clock()
+    scheduler = Scheduler(service, {}, sleep=clock.sleep)
+
+    scheduler.start()
+    try:
+        await asyncio.wait_for(clock.arrived.wait(), timeout=5)
+        record = scheduler.legacy_migration
+        assert (record.failures, record.last_error_type) == (1, "OSError")
+        assert record.complete is False
+
+        await clock.tick()
+        assert (record.failures, record.last_error_type) == (2, "RuntimeError")
+        assert clock.asked == [LEGACY_MIGRATION_FAILURE_RETRY_S] * 2
+
+        clock.release()
+        await _until(lambda: record.complete)
+        assert record.promoted == 1
+        assert "OSError" in capsys.readouterr().err
+        assert "secret" not in record.last_error_type
+    finally:
+        await scheduler.aclose()
+
+
+async def test_closing_the_scheduler_cancels_a_blocked_legacy_migration() -> None:
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_gate = asyncio.Event()
+    scheduler = Scheduler(service, {})
+
+    scheduler.start()
+    await _until(lambda: scheduler.legacy_migration.running)
+    assert ingestion.legacy_migrations == 1
+
+    await asyncio.wait_for(scheduler.aclose(), timeout=5)
+
+    assert scheduler.legacy_migration.running is False
+    assert scheduler.legacy_migration.complete is False
+    assert _no_migration_task_running()
+
+
+async def test_closing_the_scheduler_cancels_a_legacy_migration_waiting_to_retry() -> None:
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_results = [LegacySnapshotMigration(deferred=1)]
+    clock = Clock()
+    scheduler = Scheduler(service, {}, sleep=clock.sleep)
+
+    scheduler.start()
+    await asyncio.wait_for(clock.arrived.wait(), timeout=5)
+
+    await asyncio.wait_for(scheduler.aclose(), timeout=5)
+
+    assert scheduler.legacy_migration.complete is False
+    assert scheduler.legacy_migration.running is False
+    assert _no_migration_task_running()
+
+
+async def test_a_long_running_legacy_migration_does_not_block_other_scheduled_work() -> None:
+    service, ingestion = service_with({"handbook": source(schedule_s=600)})
+    ingestion.legacy_migration_gate = asyncio.Event()
+    clock = Clock()
+    scheduler = Scheduler(service, Scheduler.configure(service), sleep=clock.sleep)
+
+    scheduler.start()
+    try:
+        await _until(lambda: scheduler.legacy_migration.running)
+        await clock.tick()
+
+        assert ingestion.synced == ["handbook"]
+        assert scheduler.reembedding.complete
+        assert scheduler.legacy_migration.complete is False
+        assert scheduler.legacy_migration.running is True
     finally:
         await scheduler.aclose()
 

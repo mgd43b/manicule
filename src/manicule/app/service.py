@@ -192,6 +192,7 @@ if TYPE_CHECKING:
     from manicule.parsers.config import SourceCodeConfig
     from manicule.plugins.registry import Discovery
     from manicule.retrieval.retriever import RetrievalResult
+    from manicule.storage.legacy_snapshots import LegacySnapshotMigration
     from manicule.storage.vector_migration import VectorMigration
 
 
@@ -4029,6 +4030,16 @@ class ApplicationService:
         ingestion = await self._backend.ingestion()
         return await ingestion.reembed_recover_pending()
 
+    async def migrate_legacy_snapshots(self) -> LegacySnapshotMigration:
+        """Internal serving-process background pass: give pre-snapshot originals an owner.
+
+        Resumable and safe to call repeatedly; the scheduler retries it while another process
+        holds a connector's lease. Its progress is what ``doctor``'s
+        ``legacy-snapshot-migration`` check reports.
+        """
+        ingestion = await self._backend.ingestion()
+        return await ingestion.migrate_legacy_snapshots()
+
     async def document_reindex_stale(
         self, *, batch: int = DEFAULT_SWEEP_BATCH, dry_run: bool = False
     ) -> r.StaleReparseReport:
@@ -4443,7 +4454,9 @@ class ApplicationService:
         is, on the one endpoint an orchestrator uses to restart things.
 
         It reports nothing about the corpus. A probe is reachable by whatever can reach the
-        port, and "412 documents" is a corpus fingerprint.
+        port, and "412 documents" is a corpus fingerprint. Nor does it wait for, or report,
+        the background legacy snapshot migration: that pass runs after the process is serving,
+        and its progress is ``doctor``'s ``legacy-snapshot-migration`` check.
 
         **It answers in bounded time however busy the process is.** The question is one
         constant query (:meth:`~manicule.app.ports.DocumentSurface.ping`), not a count of the
@@ -4618,6 +4631,13 @@ class ApplicationService:
         # whether the pointer naming them means anything to the backend now configured.
         checks.extend(
             await self._bounded(("vector_backend",), self._vector_backend_check(), deadline)
+        )
+        # Storage-shaped and about a background pass rather than about damage: whether
+        # retained originals from before snapshots existed have all been given an owner yet.
+        checks.extend(
+            await self._bounded(
+                ("legacy-snapshot-migration",), self._legacy_snapshot_migration_check(), deadline
+            )
         )
         checks.extend(await self._bounded(("glossary",), self._glossary_check(), deadline))
         checks.extend(await self._bounded(("connectors",), self._connectors_check(), deadline))
@@ -6769,6 +6789,80 @@ class ApplicationService:
                 f"({configured})."
             ),
             facts=facts,
+        )
+
+    async def _legacy_snapshot_migration_check(self) -> r.Check:
+        """Whether retained originals from before snapshots existed all have an owner yet.
+
+        The pass runs in the background of a serving process and never gates opening the store,
+        readiness or a read, so being mid-way is the expected state after an upgrade on an old
+        corpus and is ``ok``. It is ``degraded`` only when work remains and nothing is doing it
+        (no live lease), which means no serving writer is running it. Read from durable rows,
+        so a separate reader process sees what the serving writer is doing. Counts and booleans
+        only; never a connector name, source id or path.
+        """
+        from manicule.storage.docstore import SqliteDocStore  # noqa: PLC0415
+        from manicule.storage.legacy_snapshots import (  # noqa: PLC0415
+            DEFAULT_PAGE_SIZE,
+            legacy_snapshot_status,
+        )
+
+        try:
+            store = await self._backend.documents()
+            if not isinstance(store, SqliteDocStore):
+                return r.Check(
+                    name="legacy-snapshot-migration",
+                    state="ok",
+                    detail="not applicable: this document store has no pre-snapshot originals",
+                    facts={"applicable": False},
+                )
+            status = await legacy_snapshot_status(store)
+        except Exception as exc:  # noqa: BLE001 - the exception is the diagnosis
+            return r.Check(
+                name="legacy-snapshot-migration",
+                state="unknown",
+                detail=f"migration state could not be read: {type(exc).__name__}: {exc}",
+                facts={"error_type": type(exc).__name__},
+            )
+        facts: dict[str, JsonValue] = {
+            "pending_connectors": status.pending_connectors,
+            "running": status.running,
+            "journaled": status.journaled,
+        }
+        if status.complete:
+            return r.Check(
+                name="legacy-snapshot-migration",
+                state="ok",
+                detail="no retained original is waiting for snapshot ownership",
+                facts=facts,
+            )
+        at_least = "at least " if status.pending_connectors >= DEFAULT_PAGE_SIZE else ""
+        pending = f"{at_least}{status.pending_connectors} source(s) still hold retained originals"
+        if status.running:
+            return r.Check(
+                name="legacy-snapshot-migration",
+                state="ok",
+                detail=(
+                    f"a background pass is giving retained originals from before snapshots an "
+                    f"owner: {pending}, and {status.journaled} document(s) are recorded so far. "
+                    f"This is expected after an upgrade on an old corpus; serving and reads are "
+                    f"unaffected."
+                ),
+                facts=facts,
+            )
+        return r.Check(
+            name="legacy-snapshot-migration",
+            state="degraded",
+            detail=(
+                f"{pending}, and no background pass is running: it waits for a serving writer. "
+                f"{status.journaled} document(s) are recorded so far and a pass resumes where "
+                f"it stopped. Nothing blocks reads meanwhile."
+            ),
+            facts=facts,
+            remedy=(
+                "start the server with manicule serve (it runs the pass in the background and "
+                "resumes where it stopped); nothing blocks reads meanwhile"
+            ),
         )
 
     async def _index_check(self) -> r.Check:

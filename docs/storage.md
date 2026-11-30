@@ -3188,13 +3188,36 @@ It also refuses with an aggregate count while any acquired envelope remains, inc
 history: removing that column would silently discard the only complete recipe for reconstructing
 the retained source bytes. Diagnostics contain counts only, never source ids, URIs or metadata.
 
-The first snapshot-aware startup also migrates pre-snapshot publications that already own
-retained originals. It scans one workspace and connector in keyset pages, validates each blob
-against its content address, and writes the result through the same immutable acquisition
-manifest API used by a live sync. Deterministic run and item identities make a crash or repeated
-startup resume without duplicate ownership. Missing and corrupt files become typed omission
-counts; no connector is resolved, no publication is changed, and every healthy manifest record
-is immediately an independent blob-GC root.
+Pre-snapshot publications that already own retained originals are migrated by a background
+pass, not by opening the store. A serving writer starts the pass after it is already serving;
+readiness, search and every other call do not wait for it, and one-shot writer commands (`sync`,
+`reindex` and the rest) do not run it, so only a served process does. The pass scans one workspace
+and connector in keyset pages, validates each blob against its content address, and writes the
+result through the same immutable acquisition manifest API used by a live sync. Every step is
+per page rather than per document: one set-based question asks which documents of the page an
+authoritative promoted manifest already covers, one transaction journals the rest, one commits
+their acquisition edges, and one set-based statement settles the run, so the cost is a few
+writer transactions per hundred documents, not several per document. Blob reads happen outside
+every write transaction. Each connector is
+claimed under a 5 minute lease, and while a connector is being swept the pass holds that
+connector's derived-source lease, so a sync of the same connector waits while all reads carry on.
+The lease is held for the whole sweep because an unsettled migration run cannot coexist with a
+live sync of its connector: creating a run supersedes the connector's other unsettled runs, so a
+sync that slipped in between pages would fence the migration, and the migration would fence it.
+The derived barrier has two source slots (the authoring source's and one shared by every other
+source), so the price is that other non-authoring syncs, standalone writes and maintenance
+queue behind the connector being swept until it finishes, which is the one thing about this pass
+that is not invisible to a writer. Deterministic run and item identities make a crash, a restart or a
+repeated pass resume without duplicate ownership. While another process holds a connector's
+lease the pass is retried every minute, so a restart or a rollback inside the lease no longer
+refuses to start. Missing and corrupt files become typed omission counts; no connector is
+resolved, no publication is changed, and every healthy manifest record is immediately an
+independent blob-GC root.
+
+Progress is read from the durable rows, so it is visible in `doctor` as the
+`legacy-snapshot-migration` check, including from a separate reader process. It reports counts
+only: the connectors still waiting (capped at one page, so "at least"), whether a live lease is
+held, and how many documents the unfinished runs have recorded so far.
 
 These manifests explicitly set `scope_inventory_complete = false`. Their membership is a fact
 about locally published documents, not proof that the remote source was fully enumerated. They
