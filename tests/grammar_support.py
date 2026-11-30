@@ -77,6 +77,32 @@ def source_cache() -> Path:
     return grammars.cache_directory()
 
 
+def cached_library(language: str) -> Path:
+    """The file in this machine's grammar cache that holds ``language``, named without the builder.
+
+    The name is **not** ``libtree_sitter_{language}`` for every language, and which languages
+    it differs for changes between pack releases: ``csharp`` has always been ``c_sharp``, and
+    from 1.28 ``python``, ``rust``, ``java``, ``javascript`` and ``css`` carry an ``_orchard``
+    suffix. A test that spells the name out is a test of one release, so this lists the shapes
+    the pack has used and fails loudly, naming the directory, when a release invents another —
+    rather than letting the missing file surface as a ``FileNotFoundError`` in a copy.
+
+    Deliberately not the builder's own probe: tests that assert the builder found the right
+    file need an answer the builder did not give.
+    """
+    suffix = grammar_bundle.library_suffix()
+    directory = source_cache()
+    for stem in (f"libtree_sitter_{language}", f"libtree_sitter_{language}_orchard"):
+        candidate = directory / f"{stem}{suffix}"
+        if candidate.is_file():
+            return candidate
+    pytest.fail(
+        f"no library for {language!r} in {directory}: expected libtree_sitter_{language}{suffix} "
+        f"or libtree_sitter_{language}_orchard{suffix}. A pack release has named it another "
+        f"way; add the new shape here."
+    )
+
+
 def require_source_grammars(languages: tuple[str, ...] = BUNDLE_LANGUAGES) -> None:
     """Skip unless ``languages`` are on this machine — or fail, under the CI switch."""
     grammars.configure_pack(grammars.DECLARED_LANGUAGES)
@@ -108,6 +134,7 @@ __all__ = [
     "REQUIRE_BUNDLE_ENV",
     "UNREACHABLE_MANIFEST",
     "build_bundle",
+    "cached_library",
     "require_source_grammars",
     "source_cache",
 ]

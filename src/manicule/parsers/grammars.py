@@ -321,10 +321,12 @@ for a reason established by running the queries rather than by reading about the
   listed: mapping ``VarDecl`` too would name every ``const`` in the file, and a symbol that
   names an import is worse than no symbol.
 
-``css`` and ``sql`` are declared, have no tags query and no entry here, so their blocks carry
-``symbol=None`` — a :class:`~manicule.core.anchors.LineAnchor` with exact lines and no
-symbol, which is honest and still cites correctly. Because the pack version is pinned and the
-language set is declared, which languages fall into that case is identical on every machine.
+A declared language with no tags query and no entry here carries ``symbol=None`` — a
+:class:`~manicule.core.anchors.LineAnchor` with exact lines and no symbol, which is honest and
+still cites correctly. As of pack 1.28 that is ``dot`` and ``mermaid``, the diagram grammars;
+``css`` and ``sql`` were the other two until that release gave them queries. Because the pack
+version is pinned and the language set is declared, which languages fall into that case is
+identical on every machine.
 """
 
 DEFINITION_WRAPPERS: Final[Mapping[str, frozenset[str]]] = {
