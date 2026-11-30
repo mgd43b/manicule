@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     from manicule.plugins.registry import Discovery
     from manicule.storage.backup_lock import MaintenanceHold
     from manicule.storage.docstore import SqliteDocStore
+    from manicule.storage.legacy_snapshots import LegacySnapshotMigration
     from manicule.storage.reembed import (
         LanceShadowGenerations,
         SqliteReembedCorpus,
@@ -445,6 +446,11 @@ class Runtime:
     @property
     def settings(self) -> Settings:
         return self._settings
+
+    @property
+    def writable(self) -> bool:
+        """Whether this process may mutate the data directory (it holds the writer lock)."""
+        return self._writer
 
     @property
     def container(self) -> Container:
@@ -867,26 +873,13 @@ class Runtime:
             if ensure is not None:
                 await ensure()
                 await self._record_mode(engine)
-            # This is a storage-data migration rather than an Alembic schema rewrite: it must
-            # validate content-addressed files before it can make them manifest GC roots.  A
-            # writer holds the instance lock here, and no connector is constructed or called.
-            from manicule.storage.blobs import BlobStore  # noqa: PLC0415
-            from manicule.storage.docstore import SqliteDocStore  # noqa: PLC0415
-            from manicule.storage.legacy_snapshots import (  # noqa: PLC0415
-                migrate_legacy_snapshots,
-            )
-
-            if isinstance(store, SqliteDocStore):
-                migrated = await migrate_legacy_snapshots(
-                    store,
-                    BlobStore(engine, self._settings.data_dir),
-                )
-                if migrated.deferred:
-                    msg = (
-                        "legacy retained-source ownership is still leased by another process; "
-                        "writer startup refused"
-                    )
-                    raise RuntimeError(msg)
+            # The legacy retained-source ownership migration is deliberately NOT part of
+            # opening the store. It is a data-state-dependent pass over every legacy document
+            # (hours on a large corpus) that must validate content-addressed files, so doing it
+            # here made /readyz, search and every tool call wait for it, and made a restart
+            # that met another process's migration lease refuse to start at all. Serving does
+            # not depend on it: a served process runs it afterwards as a background job
+            # (`_Ingestion.migrate_legacy_snapshots`, scheduled by `Scheduler`).
             return
         if not self._migrated:
             if await self._storage_needs_initializing(engine):
@@ -2185,6 +2178,32 @@ class _Ingestion:
         return await _recover_reembed_runs(
             recoverable,
             lambda run_id: self.reembed_resume(run_id, secrets.token_urlsafe(24)),
+        )
+
+    async def migrate_legacy_snapshots(self) -> LegacySnapshotMigration:
+        """Run the legacy retained-source ownership migration; a reader never does.
+
+        **Not under** :meth:`Runtime.derived_mutation_guard`. That guard is exclusive and this
+        pass can run for hours on a large corpus, so holding it would stop every sync and
+        publication for the duration. The exclusion that matters is per connector: the migration
+        takes each connector's source lease for that connector's sweep only, so a sync of the
+        same connector waits, and everything else carries on.
+        """
+        from manicule.storage.blobs import BlobStore  # noqa: PLC0415
+        from manicule.storage.docstore import SqliteDocStore  # noqa: PLC0415
+        from manicule.storage.legacy_snapshots import (  # noqa: PLC0415
+            LegacySnapshotMigration,
+            migrate_legacy_snapshots,
+        )
+
+        store = await self._runtime.documents()
+        if not self._runtime.writable or not isinstance(store, SqliteDocStore):
+            return LegacySnapshotMigration()
+        return await migrate_legacy_snapshots(
+            store,
+            BlobStore(self._runtime.require_engine(), self._runtime.settings.data_dir),
+            lease=self._runtime.derived_source_lease,
+            isolate_failures=True,
         )
 
     async def _reembed_components(

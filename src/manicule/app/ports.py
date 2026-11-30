@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from manicule.plugins.registry import Discovery
     from manicule.retrieval.retriever import RetrievalResult
     from manicule.retrieval.spanning import WorkspaceLeg
+    from manicule.storage.legacy_snapshots import LegacySnapshotMigration
     from manicule.storage.vector_migration import VectorMigration
 
 
@@ -378,6 +379,15 @@ class Ingesting(Protocol):
     async def reembed_cleanup(self, run_id: str) -> bool: ...
 
     async def reembed_recover_pending(self) -> ReembedRecovery: ...
+
+    async def migrate_legacy_snapshots(self) -> LegacySnapshotMigration:
+        """Run the legacy retained-source ownership migration once, as a background job.
+
+        Not part of opening the store: serving does not wait for it. Each connector is migrated
+        under its own source lease, so a result with ``deferred > 0`` means another process
+        holds a lease and the caller should retry later. A reader returns an empty result.
+        """
+        ...
 
     async def reindex(self, document_id: str) -> ReindexReport:
         """Re-parse one document from its retained bytes. No network."""

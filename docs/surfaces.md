@@ -966,13 +966,27 @@ behavior actually wants — `manicule_version` and the envelope's `version` both
 release whether or not anything changed.
 
 Checks, in the order `doctor` emits them: `configuration`, `transport`, `sign_in`, `plugins`,
-`storage`, `permissions`, `index`, `vector_integrity`, `vector_backend`, `glossary`,
-`connectors`, `reconciliation-overdue`, `reconciliation-proposals`, `authoring`,
+`storage`, `permissions`, `index`, `vector_integrity`, `vector_backend`,
+`legacy-snapshot-migration`, `glossary`, `connectors`, `reconciliation-overdue`,
+`reconciliation-proposals`, `authoring`,
 `collection-membership`, `sessions`, `gmail-credential`, `outlook-credential`, `security_alerts`,
 `document-identity`,
 `document-content`, `extractable-text`, `wiki-provenance`, `grammars`, `vocabularies`, `models`,
 and
 `component:<kind>:<name>` for anything already constructed.
+
+`legacy-snapshot-migration` reports the background pass that gives retained originals from
+before snapshots existed an owner (`docs/storage.md` §11.8). It is `ok` when no connector is
+waiting, and `ok` while a live lease shows a pass in progress, with the documents recorded so
+far in the sentence: that is the expected state after an upgrade on a large old corpus, and it
+does not affect serving or reads. It is `degraded` only when connectors are still waiting and no
+pass holds a live lease, which means no serving writer is running it; the remedy is `manicule
+serve`, which runs the pass in the background and resumes where it stopped. A store that is not
+the SQLite document store reports `ok`, not applicable. `facts` are `pending_connectors` (capped
+at one page, so "at least" when it reaches 100), `running` and `journaled`: counts and a boolean,
+never a connector name, source id or path. It is `unknown` if the state could not be read. It
+reads durable rows, so a `doctor` typed in a separate process sees the serving writer's progress.
+Migration state is not part of readiness: `/readyz` does not wait for the pass.
 
 `extractable-text` is `degraded` when more than 5% of a source's documents ended
 `no_extractable_text`. It is the trigger [#23](https://github.com/mgd43b/manicule/issues/23)
@@ -1637,7 +1651,9 @@ and the others still answer.
 Both are unauthenticated, so both carry `{"status": …}` and nothing else — no counts, no
 configuration and no reason for an unready answer. "412 documents, chunker structural" is a
 corpus fingerprint, and so, more quietly, is the text of a database error. What "ready" *means*
-is the service's decision (`ApplicationService.ready`), not the route's.
+is the service's decision (`ApplicationService.ready`), not the route's. It does not include
+the background legacy snapshot migration, which runs after the process is serving and is reported
+by `doctor`'s `legacy-snapshot-migration` check instead.
 
 ### 9.2 Identity
 

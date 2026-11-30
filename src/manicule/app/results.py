@@ -2844,7 +2844,8 @@ class Check(Payload):
 
     ``name`` is the **stable identifier**: ``configuration``, ``transport``, ``sign_in``,
     ``plugins``,
-    ``storage``, ``permissions``, ``index``, ``vector_integrity``, ``glossary``, ``connectors``,
+    ``storage``, ``permissions``, ``index``, ``vector_integrity``,
+    ``legacy-snapshot-migration``, ``glossary``, ``connectors``,
     ``authoring``, ``collection-membership``, ``reconciliation-overdue``,
     ``reconciliation-proposals``, ``sessions``, ``gmail-credential``, ``outlook-credential``,
     ``security_alerts``,

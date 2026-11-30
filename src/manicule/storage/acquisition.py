@@ -269,6 +269,59 @@ _RECORD_TRANSITIONS: dict[AcquisitionRecordState, set[AcquisitionRecordState]] =
     AcquisitionRecordState.OMITTED: set(),
 }
 
+MAX_TRANSITION_BATCH = 500
+"""Most record edges one :meth:`~AcquisitionJournalMixin.transition_acquisition_records` takes.
+
+Edges, not records: a record moving DISCOVERED to ACQUIRED is two. The bound is on how long one
+call may hold SQLite's single writer slot.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordEdge:
+    """One requested record transition, with the evidence the edge may carry.
+
+    The fields are the keyword arguments of
+    :meth:`~AcquisitionJournalMixin.transition_acquisition_record`, with the same meaning.
+    """
+
+    source_id: str
+    expected: AcquisitionRecordState
+    target: AcquisitionRecordState
+    blob_ref: str | None = None
+    acquired_source: AcquiredSource | None = None
+    fetched_version_token: str | UnsetValue | None = UNSET
+    diagnostic: AcquisitionDiagnostic | None = None
+    snapshot_outcome: SnapshotItemOutcome | None = None
+
+
+def _validate_record_edge(edge: RecordEdge) -> None:
+    """Refuse an edge that is malformed on its face, before any transaction opens."""
+    expected, target = edge.expected, edge.target
+    if target not in _RECORD_TRANSITIONS[expected]:
+        msg = f"invalid acquisition record transition: {expected} -> {target}"
+        raise InvalidAcquisitionTransitionError(msg)
+    if edge.snapshot_outcome is not None and (
+        target is not AcquisitionRecordState.ACQUIRED
+        or edge.snapshot_outcome is not SnapshotItemOutcome.REUSED
+    ):
+        msg = "an explicit snapshot outcome is valid only for acquired reused evidence"
+        raise InvalidAcquisitionTransitionError(msg)
+    if target is AcquisitionRecordState.ACQUIRED and edge.blob_ref is None:
+        msg = "an acquired record requires a retained blob reference"
+        raise InvalidAcquisitionTransitionError(msg)
+    if target is AcquisitionRecordState.ACQUIRED and edge.acquired_source is None:
+        msg = "an acquired record requires its complete retained source envelope"
+        raise InvalidAcquisitionTransitionError(msg)
+    if edge.acquired_source is not None:
+        if edge.acquired_source.source_id != edge.source_id:
+            msg = "the acquired source identity does not match the journal record"
+            raise InvalidAcquisitionTransitionError(msg)
+        if edge.blob_ref is not None and edge.acquired_source.content_hash != edge.blob_ref:
+            msg = "the acquired source hash does not match its retained blob"
+            raise InvalidAcquisitionTransitionError(msg)
+
+
 _BLOB_BACKLOG_STATES = (
     AcquisitionRecordState.DISCOVERED,
     AcquisitionRecordState.ACQUIRING,
@@ -421,7 +474,13 @@ async def _apply_blob_backlog_edge(  # noqa: PLR0912 - one atomic old/new pin ed
 
 
 async def _rebuild_blob_backlog(session: AsyncSession) -> None:
-    """Repair the exact ledger after a bounded bulk transition or migration-era takeover."""
+    """Repair the exact ledger after a bounded bulk transition or migration-era takeover.
+
+    The global capacity total is resynchronized from the rebuilt ledger in the same breath. A
+    bulk transition changes records without passing through the per-edge decrements that keep
+    that singleton exact, so rebuilding only the rows left it pinned at whatever the unsettled
+    records had once held, and a later admission was refused against capacity nothing used.
+    """
     await session.execute(delete(models.AcquisitionBlobBacklog))
     await session.execute(
         sqlite_insert(models.AcquisitionBlobBacklog).from_select(
@@ -443,11 +502,6 @@ async def _rebuild_blob_backlog(session: AsyncSession) -> None:
             .group_by(models.AcquisitionRecord.blob_ref, models.Blob.stored_bytes),
         )
     )
-
-
-async def rebuild_acquisition_blob_backlog(session: AsyncSession) -> None:
-    """Reconcile the global acquired-blob capacity ledger after a bulk run transition."""
-    await _rebuild_blob_backlog(session)
     total = (
         await session.execute(
             select(func.coalesce(func.sum(models.AcquisitionBlobBacklog.stored_bytes), 0))
@@ -458,6 +512,11 @@ async def rebuild_acquisition_blob_backlog(session: AsyncSession) -> None:
         .where(models.AcquisitionBacklogCapacity.id == 1)
         .values(acquired_blob_bytes=total)
     )
+
+
+async def rebuild_acquisition_blob_backlog(session: AsyncSession) -> None:
+    """Reconcile the global acquired-blob capacity ledger after a bulk run transition."""
+    await _rebuild_blob_backlog(session)
 
 
 def _run(row: models.AcquisitionRun) -> AcquisitionRun:
@@ -2517,7 +2576,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 yield _record(row)
 
     @translate_storage_capacity_errors
-    async def transition_acquisition_record(  # noqa: PLR0912, PLR0915 - one atomic state edge
+    async def transition_acquisition_record(
         self,
         run_id: str,
         source_id: str,
@@ -2534,191 +2593,304 @@ class AcquisitionJournalMixin(WorkspaceScoped):
         snapshot_outcome: SnapshotItemOutcome | None = None,
     ) -> AcquisitionRecord:
         """Move one record under both a state CAS and the owning run's lease fence."""
-        if target not in _RECORD_TRANSITIONS[expected]:
-            msg = f"invalid acquisition record transition: {expected} -> {target}"
-            raise InvalidAcquisitionTransitionError(msg)
-        if snapshot_outcome is not None and (
-            target is not AcquisitionRecordState.ACQUIRED
-            or snapshot_outcome is not SnapshotItemOutcome.REUSED
-        ):
-            msg = "an explicit snapshot outcome is valid only for acquired reused evidence"
-            raise InvalidAcquisitionTransitionError(msg)
-        if target is AcquisitionRecordState.ACQUIRED and blob_ref is None:
-            msg = "an acquired record requires a retained blob reference"
-            raise InvalidAcquisitionTransitionError(msg)
-        if target is AcquisitionRecordState.ACQUIRED and acquired_source is None:
-            msg = "an acquired record requires its complete retained source envelope"
-            raise InvalidAcquisitionTransitionError(msg)
-        if acquired_source is not None:
-            if acquired_source.source_id != source_id:
-                msg = "the acquired source identity does not match the journal record"
-                raise InvalidAcquisitionTransitionError(msg)
-            if blob_ref is not None and acquired_source.content_hash != blob_ref:
-                msg = "the acquired source hash does not match its retained blob"
-                raise InvalidAcquisitionTransitionError(msg)
+        edge = RecordEdge(
+            source_id=source_id,
+            expected=expected,
+            target=target,
+            blob_ref=blob_ref,
+            acquired_source=acquired_source,
+            fetched_version_token=fetched_version_token,
+            diagnostic=diagnostic,
+            snapshot_outcome=snapshot_outcome,
+        )
+        _validate_record_edge(edge)
         async with self._sessions.begin() as session:
             # Acquire the SQLite writer before any read. A deferred read followed by UPDATE is
             # an un-waitable lock upgrade when eight reuse workers reach it together.
             await self._begin_capacity_guard(session)
+            return await self._transition_record_in_session(
+                session,
+                run_id,
+                edge,
+                lease_owner=lease_owner,
+                lease_generation=lease_generation,
+                now=now,
+            )
+
+    @translate_storage_capacity_errors
+    async def transition_acquisition_records(
+        self,
+        run_id: str,
+        edges: Sequence[RecordEdge],
+        *,
+        lease_owner: str,
+        lease_generation: int,
+        now: datetime,
+    ) -> Sequence[AcquisitionRecord]:
+        """Apply a bounded, ordered sequence of record edges in ONE writer transaction.
+
+        Exactly :meth:`transition_acquisition_record` applied to each edge in order, with the
+        same validation, state CAS, lease fence, blob-backlog ledger and counter maintenance,
+        and the same all-or-nothing outcome for the whole call: one failing edge rolls back every
+        edge before it. What it removes is the per-edge transaction, which is what bounds a
+        sweep over a large journal. The same record may appear in consecutive edges (for
+        example DISCOVERED to ACQUIRING to ACQUIRED), and each edge sees the one before it.
+
+        Callers size the batch by how long they are willing to hold SQLite's single writer
+        slot, not by memory: other writers wait on it.
+        """
+        if len(edges) > MAX_TRANSITION_BATCH:
+            msg = f"acquisition transition batches are limited to {MAX_TRANSITION_BATCH} edges"
+            raise ValueError(msg)
+        if not edges:
+            return ()
+        for edge in edges:
+            _validate_record_edge(edge)
+        async with self._sessions.begin() as session:
+            await self._begin_capacity_guard(session)
+            return tuple(
+                [
+                    await self._transition_record_in_session(
+                        session,
+                        run_id,
+                        edge,
+                        lease_owner=lease_owner,
+                        lease_generation=lease_generation,
+                        now=now,
+                    )
+                    for edge in edges
+                ]
+            )
+
+    async def _transition_record_in_session(  # noqa: PLR0912, PLR0915 - one atomic state edge
+        self,
+        session: AsyncSession,
+        run_id: str,
+        edge: RecordEdge,
+        *,
+        lease_owner: str,
+        lease_generation: int,
+        now: datetime,
+    ) -> AcquisitionRecord:
+        """One validated edge inside a writer transaction the caller already holds."""
+        source_id = edge.source_id
+        expected = edge.expected
+        target = edge.target
+        blob_ref = edge.blob_ref
+        acquired_source = edge.acquired_source
+        fetched_version_token = edge.fetched_version_token
+        diagnostic = edge.diagnostic
+        snapshot_outcome = edge.snapshot_outcome
+        run = await self._required_run_row(session, run_id)
+        self._require_live_lease(run, lease_owner, lease_generation, now)
+        if run.state is AcquisitionRunState.SETTLED:
+            msg = f"acquisition run {run_id!r} is settled"
+            raise AcquisitionConflictError(msg)
+        if run.acquisition_completed_at is not None and (
+            blob_ref is not None
+            or acquired_source is not None
+            or fetched_version_token is not UNSET
+        ):
+            msg = "snapshot evidence is frozen after acquisition completion"
+            raise AcquisitionConflictError(msg)
+        record = (
+            await session.execute(
+                select(models.AcquisitionRecord)
+                .where(
+                    models.AcquisitionRecord.run_id == run_id,
+                    models.AcquisitionRecord.workspace_id == self._workspace_id,
+                    models.AcquisitionRecord.source_id == source_id,
+                    models.AcquisitionRecord.state == expected,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if record is None:
+            raise AcquisitionConflictError("acquisition record state changed")
+        before_membership = _counter_membership(
+            AcquisitionRecordState(record.state),
+            (
+                None
+                if record.snapshot_outcome is None
+                else SnapshotItemOutcome(record.snapshot_outcome)
+            ),
+            record.blob_ref,
+        )
+        if (
+            target is AcquisitionRecordState.INDEXING
+            and blob_ref is None
+            and record.blob_ref is None
+        ):
+            msg = "an indexing record requires a retained blob reference"
+            raise InvalidAcquisitionTransitionError(msg)
+        values: dict[str, object] = {
+            "state": target,
+            "diagnostic": None if diagnostic is None else diagnostic.model_dump(mode="json"),
+            "updated_at": utcnow(),
+        }
+        if run.acquisition_completed_at is None:
+            if target is AcquisitionRecordState.RETRY and expected in {
+                AcquisitionRecordState.DISCOVERED,
+                AcquisitionRecordState.ACQUIRING,
+            }:
+                values["snapshot_diagnostic"] = (
+                    None if diagnostic is None else diagnostic.model_dump(mode="json")
+                )
+            elif target in {
+                AcquisitionRecordState.ACQUIRED,
+                AcquisitionRecordState.UNCHANGED,
+            }:
+                values["snapshot_diagnostic"] = None
+        if fetched_version_token is not UNSET:
+            values["fetched_version_token"] = fetched_version_token
+        if target is AcquisitionRecordState.ACQUIRING:
+            values["attempts"] = models.AcquisitionRecord.attempts + 1
+        if blob_ref is not None:
+            values["blob_ref"] = blob_ref
+        if acquired_source is not None:
+            values["acquired_source"] = acquired_source.model_dump(mode="json")
+        next_outcome = (
+            None
+            if record.snapshot_outcome is None
+            else SnapshotItemOutcome(record.snapshot_outcome)
+        )
+        if target is AcquisitionRecordState.ACQUIRED:
+            next_outcome = (
+                SnapshotItemOutcome.RETAINED if snapshot_outcome is None else snapshot_outcome
+            )
+            values["snapshot_outcome"] = next_outcome
+        elif target is AcquisitionRecordState.UNCHANGED:
+            next_outcome = (
+                SnapshotItemOutcome.REUSED
+                if blob_ref is not None and acquired_source is not None
+                else SnapshotItemOutcome.OMITTED
+            )
+            values["snapshot_outcome"] = next_outcome
+        next_blob_ref = record.blob_ref if blob_ref is None else blob_ref
+        await _apply_blob_backlog_edge(
+            session,
+            run,
+            record,
+            target=target,
+            blob_ref=next_blob_ref,
+            limit=self._max_acquired_blob_backlog_bytes,
+        )
+        live_run = select(models.AcquisitionRun.id).where(
+            models.AcquisitionRun.id == run_id,
+            models.AcquisitionRun.workspace_id == self._workspace_id,
+            models.AcquisitionRun.state != AcquisitionRunState.SETTLED,
+            models.AcquisitionRun.lease_owner == lease_owner,
+            models.AcquisitionRun.lease_generation == lease_generation,
+            models.AcquisitionRun.lease_expires_at > now,
+        )
+        conditions: list[ColumnElement[bool]] = [
+            models.AcquisitionRecord.run_id == run_id,
+            models.AcquisitionRecord.workspace_id == self._workspace_id,
+            models.AcquisitionRecord.source_id == source_id,
+            models.AcquisitionRecord.state == expected,
+            live_run.exists(),
+        ]
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                update(models.AcquisitionRecord).where(*conditions).values(**values)
+            ),
+        )
+        if result.rowcount != 1:
             run = await self._required_run_row(session, run_id)
             self._require_live_lease(run, lease_owner, lease_generation, now)
             if run.state is AcquisitionRunState.SETTLED:
-                msg = f"acquisition run {run_id!r} is settled"
+                msg = "acquisition run is settled"
                 raise AcquisitionConflictError(msg)
-            if run.acquisition_completed_at is not None and (
-                blob_ref is not None
-                or acquired_source is not None
-                or fetched_version_token is not UNSET
-            ):
-                msg = "snapshot evidence is frozen after acquisition completion"
-                raise AcquisitionConflictError(msg)
-            record = (
+            row = (
                 await session.execute(
                     select(models.AcquisitionRecord).where(
                         models.AcquisitionRecord.run_id == run_id,
                         models.AcquisitionRecord.workspace_id == self._workspace_id,
                         models.AcquisitionRecord.source_id == source_id,
-                        models.AcquisitionRecord.state == expected,
                     )
                 )
             ).scalar_one_or_none()
-            if record is None:
+            if row is None:
+                raise UnknownEntityError("acquisition record does not exist")
+            if row.state != expected:
                 raise AcquisitionConflictError("acquisition record state changed")
-            before_membership = _counter_membership(
-                AcquisitionRecordState(record.state),
-                (
-                    None
-                    if record.snapshot_outcome is None
-                    else SnapshotItemOutcome(record.snapshot_outcome)
-                ),
-                record.blob_ref,
-            )
-            if (
-                target is AcquisitionRecordState.INDEXING
-                and blob_ref is None
-                and record.blob_ref is None
-            ):
-                msg = "an indexing record requires a retained blob reference"
-                raise InvalidAcquisitionTransitionError(msg)
-            values: dict[str, object] = {
-                "state": target,
-                "diagnostic": None if diagnostic is None else diagnostic.model_dump(mode="json"),
-                "updated_at": utcnow(),
-            }
-            if run.acquisition_completed_at is None:
-                if target is AcquisitionRecordState.RETRY and expected in {
-                    AcquisitionRecordState.DISCOVERED,
-                    AcquisitionRecordState.ACQUIRING,
-                }:
-                    values["snapshot_diagnostic"] = (
-                        None if diagnostic is None else diagnostic.model_dump(mode="json")
-                    )
-                elif target in {
-                    AcquisitionRecordState.ACQUIRED,
-                    AcquisitionRecordState.UNCHANGED,
-                }:
-                    values["snapshot_diagnostic"] = None
-            if fetched_version_token is not UNSET:
-                values["fetched_version_token"] = fetched_version_token
-            if target is AcquisitionRecordState.ACQUIRING:
-                values["attempts"] = models.AcquisitionRecord.attempts + 1
-            if blob_ref is not None:
-                values["blob_ref"] = blob_ref
-            if acquired_source is not None:
-                values["acquired_source"] = acquired_source.model_dump(mode="json")
-            next_outcome = (
-                None
-                if record.snapshot_outcome is None
-                else SnapshotItemOutcome(record.snapshot_outcome)
-            )
-            if target is AcquisitionRecordState.ACQUIRED:
-                next_outcome = (
-                    SnapshotItemOutcome.RETAINED if snapshot_outcome is None else snapshot_outcome
+            msg = "acquisition record state or capacity changed"
+            raise AcquisitionConflictError(msg)
+        _apply_counter_edge(
+            run,
+            before_membership,
+            target=target,
+            blob_ref=next_blob_ref,
+            snapshot_outcome=next_outcome,
+        )
+        if (
+            target is AcquisitionRecordState.RETRY
+            and diagnostic is not None
+            and diagnostic.stage is AcquisitionStage.ACQUISITION
+            and diagnostic.code is AcquisitionFailureCode.SOURCE_DELETED
+            and run.enumeration_completed_at is not None
+        ):
+            run.inventory_state = AcquisitionInventoryState.REENUMERATION_REQUIRED
+            run.updated_at = utcnow()
+        row = (
+            await session.execute(
+                select(models.AcquisitionRecord)
+                .where(
+                    models.AcquisitionRecord.run_id == run_id,
+                    models.AcquisitionRecord.source_id == source_id,
                 )
-                values["snapshot_outcome"] = next_outcome
-            elif target is AcquisitionRecordState.UNCHANGED:
-                next_outcome = (
-                    SnapshotItemOutcome.REUSED
-                    if blob_ref is not None and acquired_source is not None
-                    else SnapshotItemOutcome.OMITTED
-                )
-                values["snapshot_outcome"] = next_outcome
-            next_blob_ref = record.blob_ref if blob_ref is None else blob_ref
-            await _apply_blob_backlog_edge(
-                session,
-                run,
-                record,
-                target=target,
-                blob_ref=next_blob_ref,
-                limit=self._max_acquired_blob_backlog_bytes,
+                .execution_options(populate_existing=True)
             )
-            live_run = select(models.AcquisitionRun.id).where(
-                models.AcquisitionRun.id == run_id,
-                models.AcquisitionRun.workspace_id == self._workspace_id,
-                models.AcquisitionRun.state != AcquisitionRunState.SETTLED,
-                models.AcquisitionRun.lease_owner == lease_owner,
-                models.AcquisitionRun.lease_generation == lease_generation,
-                models.AcquisitionRun.lease_expires_at > now,
-            )
-            conditions: list[ColumnElement[bool]] = [
-                models.AcquisitionRecord.run_id == run_id,
-                models.AcquisitionRecord.workspace_id == self._workspace_id,
-                models.AcquisitionRecord.source_id == source_id,
-                models.AcquisitionRecord.state == expected,
-                live_run.exists(),
-            ]
+        ).scalar_one()
+        return _record(row)
+
+    @translate_storage_capacity_errors
+    async def settle_acquired_records(
+        self,
+        run_id: str,
+        *,
+        lease_owner: str,
+        lease_generation: int,
+        now: datetime,
+    ) -> int:
+        """Settle every acquired record of an ``INDEXING`` run in one set-based transaction.
+
+        The end state is what moving each ``ACQUIRED`` (or ``INDEXING``) record through
+        ``INDEXING`` to ``SETTLED`` one transaction at a time produces, and the run aggregates
+        and the global blob-backlog ledger are recomputed exactly from the records rather than
+        patched edge by edge. That is the whole point: a run with hundreds of thousands of
+        records settles in one statement instead of one writer transaction per edge. Records in
+        any other state (``RETRY`` above all) are left exactly as they are, and evidence is
+        never touched, so retained ownership stays available to a connector-free rebuild.
+
+        Returns:
+            How many records were settled.
+        """
+        async with self._sessions.begin() as session:
+            await self._begin_capacity_guard(session)
+            run = await self._required_run_row(session, run_id)
+            self._require_live_lease(run, lease_owner, lease_generation, now)
+            if run.state is not AcquisitionRunState.INDEXING:
+                msg = f"acquisition run {run_id!r} is not indexing"
+                raise AcquisitionConflictError(msg)
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
-                    update(models.AcquisitionRecord).where(*conditions).values(**values)
+                    update(models.AcquisitionRecord)
+                    .where(
+                        models.AcquisitionRecord.run_id == run_id,
+                        models.AcquisitionRecord.workspace_id == self._workspace_id,
+                        models.AcquisitionRecord.state.in_(
+                            (AcquisitionRecordState.ACQUIRED, AcquisitionRecordState.INDEXING)
+                        ),
+                    )
+                    .values(state=AcquisitionRecordState.SETTLED, diagnostic=None, updated_at=now)
+                    .execution_options(synchronize_session=False)
                 ),
             )
-            if result.rowcount != 1:
-                run = await self._required_run_row(session, run_id)
-                self._require_live_lease(run, lease_owner, lease_generation, now)
-                if run.state is AcquisitionRunState.SETTLED:
-                    msg = "acquisition run is settled"
-                    raise AcquisitionConflictError(msg)
-                row = (
-                    await session.execute(
-                        select(models.AcquisitionRecord).where(
-                            models.AcquisitionRecord.run_id == run_id,
-                            models.AcquisitionRecord.workspace_id == self._workspace_id,
-                            models.AcquisitionRecord.source_id == source_id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if row is None:
-                    raise UnknownEntityError("acquisition record does not exist")
-                if row.state != expected:
-                    raise AcquisitionConflictError("acquisition record state changed")
-                msg = "acquisition record state or capacity changed"
-                raise AcquisitionConflictError(msg)
-            _apply_counter_edge(
-                run,
-                before_membership,
-                target=target,
-                blob_ref=next_blob_ref,
-                snapshot_outcome=next_outcome,
-            )
-            if (
-                target is AcquisitionRecordState.RETRY
-                and diagnostic is not None
-                and diagnostic.stage is AcquisitionStage.ACQUISITION
-                and diagnostic.code is AcquisitionFailureCode.SOURCE_DELETED
-                and run.enumeration_completed_at is not None
-            ):
-                run.inventory_state = AcquisitionInventoryState.REENUMERATION_REQUIRED
-                run.updated_at = utcnow()
-            row = (
-                await session.execute(
-                    select(models.AcquisitionRecord).where(
-                        models.AcquisitionRecord.run_id == run_id,
-                        models.AcquisitionRecord.source_id == source_id,
-                    )
-                )
-            ).scalar_one()
-            return _record(row)
+            await self._refresh_counters(session, run)
+            return int(result.rowcount)
 
     @translate_storage_capacity_errors
     async def settle_unchanged_acquisition_record(
@@ -3495,11 +3667,13 @@ class AcquisitionJournalMixin(WorkspaceScoped):
 
 
 __all__ = [
+    "MAX_TRANSITION_BATCH",
     "AcquisitionConflictError",
     "AcquisitionCoverageError",
     "AcquisitionJournalMixin",
     "AcquisitionWatermarkConflictError",
     "InvalidAcquisitionTransitionError",
+    "RecordEdge",
     "settle_published_snapshot",
     "snapshot_manifest_matches",
 ]

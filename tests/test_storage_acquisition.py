@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sqlite3
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 import pytest
 from pydantic import ValidationError
@@ -37,19 +40,21 @@ from manicule.core.sources import DiscoveredDoc, DocRef, Watermark
 from manicule.ingest.capacity import CapacityRefusedError, CapacityResource
 from manicule.storage import acquisition as acquisition_storage
 from manicule.storage.acquisition import (
+    MAX_TRANSITION_BATCH,
     AcquisitionConflictError,
     AcquisitionCoverageError,
     AcquisitionWatermarkConflictError,
     InvalidAcquisitionTransitionError,
+    RecordEdge,
 )
 from manicule.storage.blobs import BlobStore, StoredBlob
 from manicule.storage.docstore import SqliteDocStore
-from manicule.storage.engine import create_engine
+from manicule.storage.engine import create_engine, database_path, prepare_data_dir
 from manicule.storage.migrator import current, downgrade, head_revision, upgrade
 from tests.storage_helpers import make_document
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import AsyncGenerator, Awaitable
     from pathlib import Path
 
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -4198,3 +4203,680 @@ async def test_acquired_envelope_downgrade_refuses_with_aggregate_redacted_count
         assert await current(engine) == "c41d7ea923b8"
     finally:
         await engine.dispose()
+
+
+# --- Batched and set-based record transitions -------------------------------------------------
+#
+# ``transition_acquisition_records`` and ``settle_acquired_records`` exist to cut the number of
+# writer transactions a large sweep costs. They are only correct if the end state is exactly what
+# the one-transaction-per-edge API produces, so most of these tests run the same scenario twice,
+# once each way, against two identical databases and compare everything an observer can see.
+
+_DISC = AcquisitionRecordState.DISCOVERED
+_ACQUIRING = AcquisitionRecordState.ACQUIRING
+_ACQUIRED = AcquisitionRecordState.ACQUIRED
+_INDEXING = AcquisitionRecordState.INDEXING
+_SETTLED = AcquisitionRecordState.SETTLED
+_RETRY = AcquisitionRecordState.RETRY
+_UNCHANGED = AcquisitionRecordState.UNCHANGED
+
+_RUN_COUNTERS = (
+    "acquired_count",
+    "indexed_count",
+    "unchanged_count",
+    "reused_count",
+    "retry_count",
+    "acquired_blob_bytes",
+)
+
+_RETRY_DIAGNOSTIC = AcquisitionDiagnostic(
+    stage=AcquisitionStage.ACQUISITION,
+    code=AcquisitionFailureCode.FETCH_FAILED,
+    retryable=True,
+)
+
+
+@asynccontextmanager
+async def _twin_database(
+    tmp_path: Path, migrated_template: Path
+) -> AsyncGenerator[tuple[AsyncEngine, SqliteDocStore, BlobStore]]:
+    """A second, identical migrated database, so one scenario can be run both ways."""
+    directory = tmp_path / "twin-data"
+    prepare_data_dir(directory)
+    shutil.copy2(migrated_template, database_path(directory))
+    built = create_engine(directory)
+    try:
+        twin = SqliteDocStore(built)
+        await twin.ensure_workspace()
+        yield built, twin, BlobStore(built, directory)
+    finally:
+        await built.dispose()
+
+
+async def _journaled_run(store: SqliteDocStore, count: int, run_id: str = "run") -> AcquisitionRun:
+    """A claimed run whose ``count`` records are journaled and whose enumeration is complete."""
+    lease = await _claimed_run(store, run_id)
+    for sequence in range(count):
+        await store.append_acquisition_record(
+            run_id,
+            sequence,
+            _source(f"page-{sequence}"),
+            lease_owner="worker",
+            lease_generation=lease.lease_generation,
+            now=_NOW,
+        )
+    await store.complete_acquisition_enumeration(
+        run_id,
+        None,
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+    return lease
+
+
+def _body(index: int) -> bytes:
+    return f"retained body {index}".encode()
+
+
+async def _put_bodies(blobs: BlobStore, count: int) -> list[str]:
+    hashes: list[str] = []
+    for index in range(count):
+        stored = await blobs.put(_body(index), "text/html")
+        assert isinstance(stored, StoredBlob)
+        hashes.append(stored.hash)
+    return hashes
+
+
+def _edge(
+    index: int,
+    expected: AcquisitionRecordState,
+    target: AcquisitionRecordState,
+    *,
+    blob_hash: str | None = None,
+    body_index: int | None = None,
+    diagnostic: AcquisitionDiagnostic | None = None,
+    snapshot_outcome: SnapshotItemOutcome | None = None,
+) -> RecordEdge:
+    """One edge for ``page-{index}``; an ACQUIRED edge carries the evidence of one body."""
+    source_id = f"page-{index}"
+    if target is not _ACQUIRED:
+        return RecordEdge(source_id, expected, target, diagnostic=diagnostic)
+    return RecordEdge(
+        source_id,
+        expected,
+        target,
+        blob_ref=blob_hash,
+        acquired_source=_acquired(_body(index if body_index is None else body_index), source_id),
+        fetched_version_token="v1",  # noqa: S106 - source revision, not a credential
+        diagnostic=diagnostic,
+        snapshot_outcome=snapshot_outcome,
+    )
+
+
+async def _apply_one_by_one(
+    store: SqliteDocStore, run_id: str, edges: list[RecordEdge], lease: AcquisitionRun
+) -> None:
+    """The reference semantics: every edge in its own transaction."""
+    for edge in edges:
+        await store.transition_acquisition_record(
+            run_id,
+            edge.source_id,
+            edge.expected,
+            edge.target,
+            lease_owner="worker",
+            lease_generation=lease.lease_generation,
+            now=_NOW,
+            blob_ref=edge.blob_ref,
+            acquired_source=edge.acquired_source,
+            fetched_version_token=edge.fetched_version_token,
+            diagnostic=edge.diagnostic,
+            snapshot_outcome=edge.snapshot_outcome,
+        )
+
+
+class _RecordView(NamedTuple):
+    """The fields of a journaled record a transition can change, minus its timestamps."""
+
+    sequence: int
+    source_id: str
+    state: AcquisitionRecordState
+    snapshot_outcome: SnapshotItemOutcome | None
+    blob_ref: str | None
+    acquired_source: AcquiredSource | None
+    fetched_version_token: str | None
+    attempts: int
+    diagnostic: AcquisitionDiagnostic | None
+    snapshot_diagnostic: AcquisitionDiagnostic | None
+
+
+@dataclass(frozen=True)
+class _Observed:
+    """Everything a reader can see of one run: its records, counters and the global ledger."""
+
+    records: list[_RecordView]
+    counters: dict[str, int]
+    capacity: int
+    ledger: list[tuple[str, int, int]]
+
+    @property
+    def states(self) -> dict[str, AcquisitionRecordState]:
+        return {record.source_id: record.state for record in self.records}
+
+
+class _Fence(TypedDict):
+    lease_owner: str
+    lease_generation: int
+    now: datetime
+
+
+def _fence(lease: AcquisitionRun) -> _Fence:
+    return {"lease_owner": "worker", "lease_generation": lease.lease_generation, "now": _NOW}
+
+
+async def _observed(engine: AsyncEngine, store: SqliteDocStore, run_id: str = "run") -> _Observed:
+    records = await store.list_acquisition_records(run_id, limit=1000)
+    run = await store.get_acquisition_run(run_id)
+    assert run is not None
+    async with engine.connect() as connection:
+        capacity = (
+            await connection.execute(
+                text("SELECT acquired_blob_bytes FROM acquisition_backlog_capacity WHERE id = 1")
+            )
+        ).scalar_one()
+        ledger = [
+            (str(row[0]), int(row[1]), int(row[2]))
+            for row in (
+                await connection.execute(
+                    text(
+                        "SELECT blob_ref, reference_count, stored_bytes "
+                        "FROM acquisition_blob_backlog ORDER BY blob_ref"
+                    )
+                )
+            ).all()
+        ]
+    return _Observed(
+        records=[
+            _RecordView(
+                record.sequence,
+                record.source.source_id,
+                record.state,
+                record.snapshot_outcome,
+                record.blob_ref,
+                record.acquired_source,
+                record.fetched_version_token,
+                record.attempts,
+                record.diagnostic,
+                record.snapshot_diagnostic,
+            )
+            for record in records
+        ],
+        counters={name: int(getattr(run, name)) for name in _RUN_COUNTERS},
+        capacity=int(capacity),
+        ledger=ledger,
+    )
+
+
+async def test_batched_edges_equal_the_same_edges_applied_one_at_a_time(
+    engine: AsyncEngine,
+    data_dir: Path,
+    store: SqliteDocStore,
+    tmp_path: Path,
+    migrated_template: Path,
+) -> None:
+    """A batch is only a cheaper way to apply edges, never a different outcome.
+
+    The scenario touches every aggregate a transition maintains: retained blobs (acquired bytes
+    and the global backlog ledger), a reused outcome, an unchanged record, a retry that never
+    held a blob and a retry that did.
+    """
+    count = 7
+
+    def edges(hashes: list[str]) -> list[RecordEdge]:
+        discovered = [_edge(index, _DISC, _ACQUIRING) for index in range(6)]
+        return [
+            *discovered,
+            _edge(0, _ACQUIRING, _ACQUIRED, blob_hash=hashes[0]),
+            _edge(1, _ACQUIRING, _ACQUIRED, blob_hash=hashes[1]),
+            _edge(2, _ACQUIRING, _ACQUIRED, blob_hash=hashes[2]),
+            _edge(
+                3,
+                _ACQUIRING,
+                _ACQUIRED,
+                blob_hash=hashes[3],
+                snapshot_outcome=SnapshotItemOutcome.REUSED,
+            ),
+            _edge(4, _ACQUIRING, _RETRY, diagnostic=_RETRY_DIAGNOSTIC),
+            _edge(5, _ACQUIRING, _ACQUIRED, blob_hash=hashes[5]),
+            _edge(5, _ACQUIRED, _RETRY),
+            RecordEdge("page-6", _DISC, _UNCHANGED),
+        ]
+
+    # One run, applied one edge per transaction.
+    reference_lease = await _journaled_run(store, count)
+    reference_hashes = await _put_bodies(BlobStore(engine, data_dir), count)
+    await _apply_one_by_one(store, "run", edges(reference_hashes), reference_lease)
+    reference = await _observed(engine, store)
+
+    async with _twin_database(tmp_path, migrated_template) as (twin_engine, twin, twin_blobs):
+        batch_lease = await _journaled_run(twin, count)
+        batch_hashes = await _put_bodies(twin_blobs, count)
+        assert batch_hashes == reference_hashes
+        applied = await twin.transition_acquisition_records(
+            "run",
+            edges(batch_hashes),
+            lease_owner="worker",
+            lease_generation=batch_lease.lease_generation,
+            now=_NOW,
+        )
+        batched = await _observed(twin_engine, twin)
+
+    assert len(applied) == len(edges(batch_hashes))
+    assert batched == reference
+    # The comparison is only meaningful if the scenario actually moved every aggregate.
+    counters = reference.counters
+    assert counters["acquired_count"] == 4
+    assert counters["reused_count"] == 1
+    assert counters["unchanged_count"] == 1
+    assert counters["retry_count"] == 2
+    assert counters["acquired_blob_bytes"] > 0
+    assert reference.ledger
+
+
+async def test_a_batch_whose_last_edge_loses_its_compare_and_swap_applies_nothing(
+    engine: AsyncEngine, store: SqliteDocStore
+) -> None:
+    """One writer transaction means one failing edge rolls back every edge before it."""
+    lease = await _journaled_run(store, 3)
+    before = await _observed(engine, store)
+
+    with pytest.raises(AcquisitionConflictError):
+        await store.transition_acquisition_records(
+            "run",
+            [
+                _edge(0, _DISC, _ACQUIRING),
+                _edge(1, _DISC, _ACQUIRING),
+                # page-2 is DISCOVERED, so this expectation loses at the state CAS.
+                _edge(2, _ACQUIRING, _RETRY, diagnostic=_RETRY_DIAGNOSTIC),
+            ],
+            lease_owner="worker",
+            lease_generation=lease.lease_generation,
+            now=_NOW,
+        )
+
+    after = await _observed(engine, store)
+    assert after == before
+    assert set(after.states.values()) == {_DISC}
+    assert after.counters == dict.fromkeys(_RUN_COUNTERS, 0)
+
+
+async def test_batch_validation_refuses_before_any_transaction_opens(
+    engine: AsyncEngine, store: SqliteDocStore
+) -> None:
+    """A malformed edge anywhere in the batch spares the valid edges that precede it."""
+    lease = await _journaled_run(store, 2)
+    before = await _observed(engine, store)
+    kwargs = _fence(lease)
+    unwritten_hash = "a" * 64  # validation refuses before any blob is looked up
+
+    with pytest.raises(InvalidAcquisitionTransitionError):
+        await store.transition_acquisition_records(
+            "run",
+            [_edge(0, _DISC, _ACQUIRING), RecordEdge("page-1", _DISC, _SETTLED)],
+            **kwargs,
+        )
+    with pytest.raises(InvalidAcquisitionTransitionError, match="blob reference"):
+        await store.transition_acquisition_records(
+            "run",
+            [
+                _edge(0, _DISC, _ACQUIRING),
+                RecordEdge(
+                    "page-1",
+                    _ACQUIRING,
+                    _ACQUIRED,
+                    acquired_source=_acquired(_body(0), "page-1"),
+                ),
+            ],
+            **kwargs,
+        )
+    with pytest.raises(InvalidAcquisitionTransitionError, match="source envelope"):
+        await store.transition_acquisition_records(
+            "run",
+            [
+                _edge(0, _DISC, _ACQUIRING),
+                RecordEdge("page-1", _ACQUIRING, _ACQUIRED, blob_ref=unwritten_hash),
+            ],
+            **kwargs,
+        )
+
+    assert await _observed(engine, store) == before
+
+
+async def test_batch_size_is_bounded_and_an_empty_batch_is_a_no_op(
+    engine: AsyncEngine, store: SqliteDocStore
+) -> None:
+    """The bound is on edges, because it is what bounds the single writer slot."""
+    lease = await _journaled_run(store, 1)
+    kwargs = _fence(lease)
+    before = await _observed(engine, store)
+
+    assert await store.transition_acquisition_records("run", [], **kwargs) == ()
+    with pytest.raises(ValueError, match=str(MAX_TRANSITION_BATCH)):
+        await store.transition_acquisition_records(
+            "run",
+            [RecordEdge("page-0", _DISC, _ACQUIRING)] * (MAX_TRANSITION_BATCH + 1),
+            **kwargs,
+        )
+    assert await _observed(engine, store) == before
+
+    # Exactly the limit is accepted: one DISCOVERED -> ACQUIRING, then RETRY/ACQUIRING pairs.
+    cycle = [_edge(0, _DISC, _ACQUIRING)]
+    while len(cycle) < MAX_TRANSITION_BATCH - 1:
+        cycle.append(_edge(0, _ACQUIRING, _RETRY))
+        cycle.append(_edge(0, _RETRY, _ACQUIRING))
+    cycle.append(_edge(0, _ACQUIRING, _RETRY))
+    assert len(cycle) == MAX_TRANSITION_BATCH
+    applied = await store.transition_acquisition_records("run", cycle, **kwargs)
+    assert len(applied) == MAX_TRANSITION_BATCH
+    assert applied[-1].state is _RETRY
+    assert applied[-1].attempts == MAX_TRANSITION_BATCH // 2
+
+
+@pytest.mark.parametrize(
+    ("owner", "generation_offset", "now_offset"),
+    [
+        ("worker", 1, timedelta(0)),
+        ("someone-else", 0, timedelta(0)),
+        ("worker", 0, timedelta(minutes=2)),
+    ],
+    ids=["wrong-generation", "wrong-owner", "expired-lease"],
+)
+async def test_a_batch_under_a_stale_lease_changes_nothing(
+    engine: AsyncEngine,
+    store: SqliteDocStore,
+    *,
+    owner: str,
+    generation_offset: int,
+    now_offset: timedelta,
+) -> None:
+    """The lease fence covers the whole batch; a deposed worker cannot land a single edge."""
+    lease = await _journaled_run(store, 2)
+    before = await _observed(engine, store)
+
+    with pytest.raises(AcquisitionConflictError):
+        await store.transition_acquisition_records(
+            "run",
+            [_edge(0, _DISC, _ACQUIRING), _edge(1, _DISC, _ACQUIRING)],
+            lease_owner=owner,
+            lease_generation=lease.lease_generation + generation_offset,
+            now=_NOW + now_offset,
+        )
+
+    assert await _observed(engine, store) == before
+
+
+async def test_chained_edges_on_one_record_see_each_other_and_count_only_the_final_state(
+    engine: AsyncEngine, store: SqliteDocStore
+) -> None:
+    """DISCOVERED to ACQUIRING to RETRY in one call leaves one retry, not two edges' worth."""
+    lease = await _journaled_run(store, 1)
+
+    applied = await store.transition_acquisition_records(
+        "run",
+        [
+            _edge(0, _DISC, _ACQUIRING),
+            _edge(0, _ACQUIRING, _RETRY, diagnostic=_RETRY_DIAGNOSTIC),
+        ],
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+
+    assert [record.state for record in applied] == [_ACQUIRING, _RETRY]
+    assert applied[-1].diagnostic == _RETRY_DIAGNOSTIC
+    assert applied[-1].snapshot_diagnostic == _RETRY_DIAGNOSTIC
+    assert applied[-1].attempts == 1
+    observed = await _observed(engine, store)
+    counters = observed.counters
+    assert counters["retry_count"] == 1
+    assert counters["acquired_count"] == 0
+    assert observed.ledger == []
+
+
+async def _run_to_indexing(
+    store: SqliteDocStore, lease: AcquisitionRun, edges: list[RecordEdge]
+) -> None:
+    """Apply ``edges`` and move the run to INDEXING, the state ``settle`` requires."""
+    await store.transition_acquisition_records(
+        "run",
+        edges,
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+    await store.transition_acquisition_run(
+        "run",
+        AcquisitionRunState.ACQUIRING,
+        AcquisitionRunState.INDEXING,
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+
+
+def _acquired_and_retry_edges(hashes: list[str]) -> list[RecordEdge]:
+    """Four acquired records (two share bytes) and two retries, one of which holds a blob."""
+    acquiring = [_edge(index, _DISC, _ACQUIRING) for index in range(6)]
+    return [
+        *acquiring,
+        _edge(0, _ACQUIRING, _ACQUIRED, blob_hash=hashes[0]),
+        _edge(1, _ACQUIRING, _ACQUIRED, blob_hash=hashes[0], body_index=0),
+        _edge(2, _ACQUIRING, _ACQUIRED, blob_hash=hashes[2]),
+        _edge(3, _ACQUIRING, _ACQUIRED, blob_hash=hashes[3]),
+        _edge(4, _ACQUIRING, _ACQUIRED, blob_hash=hashes[4]),
+        _edge(4, _ACQUIRED, _RETRY, diagnostic=_RETRY_DIAGNOSTIC),
+        _edge(5, _ACQUIRING, _RETRY, diagnostic=_RETRY_DIAGNOSTIC),
+    ]
+
+
+async def test_settling_acquired_records_equals_settling_each_one_by_one(
+    engine: AsyncEngine,
+    data_dir: Path,
+    store: SqliteDocStore,
+    tmp_path: Path,
+    migrated_template: Path,
+) -> None:
+    """The set-based settle must leave the counters and the backlog ledger where N edges would.
+
+    Retries are the dangerous part: they are not settled, and the one that kept its blob must
+    still be pinned in the ledger afterwards.
+    """
+    count = 6
+    reference_lease = await _journaled_run(store, count)
+    reference_hashes = await _put_bodies(BlobStore(engine, data_dir), count)
+    await _run_to_indexing(store, reference_lease, _acquired_and_retry_edges(reference_hashes))
+    for index in range(4):
+        for expected, target in ((_ACQUIRED, _INDEXING), (_INDEXING, _SETTLED)):
+            await store.transition_acquisition_record(
+                "run",
+                f"page-{index}",
+                expected,
+                target,
+                lease_owner="worker",
+                lease_generation=reference_lease.lease_generation,
+                now=_NOW,
+            )
+    reference = await _observed(engine, store)
+
+    async with _twin_database(tmp_path, migrated_template) as (twin_engine, twin, twin_blobs):
+        lease = await _journaled_run(twin, count)
+        hashes = await _put_bodies(twin_blobs, count)
+        await _run_to_indexing(twin, lease, _acquired_and_retry_edges(hashes))
+        before = await _observed(twin_engine, twin)
+        settled = await twin.settle_acquired_records(
+            "run", lease_owner="worker", lease_generation=lease.lease_generation, now=_NOW
+        )
+        after = await _observed(twin_engine, twin)
+
+    assert settled == 4
+    assert after == reference
+    assert after.states == {
+        "page-0": _SETTLED,
+        "page-1": _SETTLED,
+        "page-2": _SETTLED,
+        "page-3": _SETTLED,
+        "page-4": _RETRY,
+        "page-5": _RETRY,
+    }
+    counters = after.counters
+    assert (counters["indexed_count"], counters["acquired_count"], counters["retry_count"]) == (
+        4,
+        4,
+        2,
+    )
+    # Before the settle four records pinned blobs and one retry did too; afterwards only the
+    # retry that kept its blob does, and it is still charged.
+    assert before.counters["acquired_blob_bytes"] > counters["acquired_blob_bytes"] > 0
+    assert [(row[0], row[1]) for row in after.ledger] == [(hashes[4], 1)]
+
+
+async def test_settling_leaves_retry_records_and_their_diagnostics_untouched(
+    engine: AsyncEngine, data_dir: Path, store: SqliteDocStore
+) -> None:
+    """A retry is unfinished work; settling must not hide it or erase why it failed."""
+    lease = await _journaled_run(store, 6)
+    hashes = await _put_bodies(BlobStore(engine, data_dir), 6)
+    await _run_to_indexing(store, lease, _acquired_and_retry_edges(hashes))
+    retries_before = await store.list_acquisition_records("run", states=(_RETRY,))
+
+    settled = await store.settle_acquired_records(
+        "run", lease_owner="worker", lease_generation=lease.lease_generation, now=_NOW
+    )
+
+    retries_after = await store.list_acquisition_records("run", states=(_RETRY,))
+    assert settled == 4
+    assert len(retries_after) == 2
+    assert [
+        (r.source.source_id, r.state, r.diagnostic, r.blob_ref, r.acquired_source, r.attempts)
+        for r in retries_after
+    ] == [
+        (r.source.source_id, r.state, r.diagnostic, r.blob_ref, r.acquired_source, r.attempts)
+        for r in retries_before
+    ]
+    assert all(record.diagnostic == _RETRY_DIAGNOSTIC for record in retries_after)
+    # Evidence is never touched either: a settled record keeps its blob and envelope.
+    settled_records = await store.list_acquisition_records("run", states=(_SETTLED,))
+    assert all(r.blob_ref is not None and r.acquired_source is not None for r in settled_records)
+
+
+async def test_settling_is_idempotent(
+    engine: AsyncEngine, data_dir: Path, store: SqliteDocStore
+) -> None:
+    """A second call after a crash and retry finds nothing left and changes nothing."""
+    lease = await _journaled_run(store, 6)
+    hashes = await _put_bodies(BlobStore(engine, data_dir), 6)
+    await _run_to_indexing(store, lease, _acquired_and_retry_edges(hashes))
+    kwargs = _fence(lease)
+
+    assert await store.settle_acquired_records("run", **kwargs) == 4
+    once = await _observed(engine, store)
+    assert await store.settle_acquired_records("run", **kwargs) == 0
+    assert await _observed(engine, store) == once
+
+
+async def test_settling_refuses_a_run_that_is_not_indexing(
+    engine: AsyncEngine, data_dir: Path, store: SqliteDocStore
+) -> None:
+    """Settling before the run has finished acquiring would publish unfinished work."""
+    lease = await _journaled_run(store, 2)
+    hashes = await _put_bodies(BlobStore(engine, data_dir), 2)
+    await store.transition_acquisition_records(
+        "run",
+        [
+            _edge(0, _DISC, _ACQUIRING),
+            _edge(0, _ACQUIRING, _ACQUIRED, blob_hash=hashes[0]),
+        ],
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+    before = await _observed(engine, store)
+
+    with pytest.raises(AcquisitionConflictError, match="not indexing"):
+        await store.settle_acquired_records(
+            "run", lease_owner="worker", lease_generation=lease.lease_generation, now=_NOW
+        )
+
+    assert await _observed(engine, store) == before
+
+
+@pytest.mark.parametrize(
+    ("owner", "generation_offset", "now_offset"),
+    [
+        ("worker", 1, timedelta(0)),
+        ("someone-else", 0, timedelta(0)),
+        ("worker", 0, timedelta(minutes=2)),
+    ],
+    ids=["wrong-generation", "wrong-owner", "expired-lease"],
+)
+async def test_settling_refuses_without_a_live_lease(
+    engine: AsyncEngine,
+    data_dir: Path,
+    store: SqliteDocStore,
+    *,
+    owner: str,
+    generation_offset: int,
+    now_offset: timedelta,
+) -> None:
+    """The lease fence applies to the set-based statement exactly as to a single edge."""
+    lease = await _journaled_run(store, 6)
+    hashes = await _put_bodies(BlobStore(engine, data_dir), 6)
+    await _run_to_indexing(store, lease, _acquired_and_retry_edges(hashes))
+    before = await _observed(engine, store)
+
+    with pytest.raises(AcquisitionConflictError, match="lease"):
+        await store.settle_acquired_records(
+            "run",
+            lease_owner=owner,
+            lease_generation=lease.lease_generation + generation_offset,
+            now=_NOW + now_offset,
+        )
+
+    assert await _observed(engine, store) == before
+
+
+async def test_settling_a_whole_run_releases_its_global_backlog_capacity(
+    engine: AsyncEngine, data_dir: Path, store: SqliteDocStore
+) -> None:
+    """The singleton capacity total must fall with the ledger, or admission starves forever.
+
+    Admission compares the singleton against the backlog limit, so bytes that a settled run no
+    longer pins but the singleton still counts are leaked capacity: nothing repairs them.
+    """
+    lease = await _journaled_run(store, 3)
+    hashes = await _put_bodies(BlobStore(engine, data_dir), 3)
+    await _run_to_indexing(
+        store,
+        lease,
+        [
+            *(_edge(index, _DISC, _ACQUIRING) for index in range(3)),
+            *(_edge(index, _ACQUIRING, _ACQUIRED, blob_hash=hashes[index]) for index in range(3)),
+        ],
+    )
+    assert (await _observed(engine, store)).capacity > 0
+
+    await store.settle_acquired_records(
+        "run", lease_owner="worker", lease_generation=lease.lease_generation, now=_NOW
+    )
+    await store.transition_acquisition_run(
+        "run",
+        AcquisitionRunState.INDEXING,
+        AcquisitionRunState.SETTLED,
+        lease_owner="worker",
+        lease_generation=lease.lease_generation,
+        now=_NOW,
+    )
+
+    observed = await _observed(engine, store)
+    assert observed.ledger == []
+    assert observed.capacity == 0

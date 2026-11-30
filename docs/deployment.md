@@ -316,6 +316,15 @@ knowing:
   values. Every ingest into that index is refused until it is re-derived, while search keeps
   answering from what it holds, so this is the moment to find out rather than the first write
   that fails.
+- **After upgrading a large corpus from before snapshots, expect a background pass.** The server
+  is ready immediately; it does not wait for it. A served process (`manicule serve`) gives the
+  retained originals of older publications an owner in the background, one connector at a time,
+  and `manicule doctor` shows its progress as `legacy-snapshot-migration` (`ok` while it runs,
+  with the documents recorded so far in the detail; `degraded` only if work remains and no served
+  process is running it). Reads and search are unaffected. Writes are not entirely: while a
+  connector is being swept, other syncs, standalone document writes and maintenance queue behind
+  it. A restart resumes where it stopped. One-shot commands such as `sync` and `reindex` do not
+  run it.
 
 ---
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.32](https://github.com/mgd43b/manicule/compare/v0.2.31...v0.2.32) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** bump astral-sh/uv ([#584](https://github.com/mgd43b/manicule/issues/584)) ([3a2da3b](https://github.com/mgd43b/manicule/commit/3a2da3b16fd5aa8b0105ec1557d3298010a7df2e))
+* **deps:** bump huggingface-hub ([#583](https://github.com/mgd43b/manicule/issues/583)) ([dd480f5](https://github.com/mgd43b/manicule/commit/dd480f597c726bb991ec8d670c3685a9e4bad240))
+* serve before migrating legacy snapshots, and make the migration cheap ([#581](https://github.com/mgd43b/manicule/issues/581)) ([7663bc5](https://github.com/mgd43b/manicule/commit/7663bc52e32e58d5473ced9e245bfd4bd446562f))
+
 ## [0.2.31](https://github.com/mgd43b/manicule/compare/v0.2.30...v0.2.31) (2026-11-24)
 
 

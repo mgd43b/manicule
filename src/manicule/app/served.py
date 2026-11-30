@@ -59,9 +59,22 @@ are the server side of that command; this is a question about the process that n
 so borrowing the name would file every one of these under an operation nobody ran.
 """
 
+LEGACY_MIGRATION_RETRY_S = 60.0
+"""How long the legacy-ownership migration waits before trying again when another process still
+holds a connector's migration lease. The lease lasts five minutes and a holder renews it while
+it works, so a minute is frequent enough to notice a release and rare enough to cost nothing."""
+
+LEGACY_MIGRATION_FAILURE_RETRY_S = 300.0
+"""How long it waits after the migration itself failed. A failure here is almost always a busy
+or unavailable database or a storage fault that needs a person, so retrying faster only fills
+the log; retrying at all is what lets a transient one resolve without a restart."""
+
 __all__ = [
+    "LEGACY_MIGRATION_FAILURE_RETRY_S",
+    "LEGACY_MIGRATION_RETRY_S",
     "SESSIONS_HELD",
     "ControlHandler",
+    "ScheduledLegacySnapshotMigration",
     "ScheduledSource",
     "ScheduledVectorSweep",
     "Scheduler",
@@ -300,6 +313,23 @@ class ScheduledReembedRecovery:
     last_error_type: str = ""
 
 
+@dataclass(slots=True)
+class ScheduledLegacySnapshotMigration:
+    """Aggregate-only progress of the background legacy retained-source ownership migration.
+
+    Counts and a class name only: nothing here names a connector, a document or a path.
+    ``waits`` is how many times a pass deferred to another process's migration lease.
+    """
+
+    connectors: int = 0
+    promoted: int = 0
+    waits: int = 0
+    failures: int = 0
+    running: bool = False
+    complete: bool = False
+    last_error_type: str = ""
+
+
 def _empty_lifecycle_reports() -> dict[str, dict[str, object]]:
     return {}
 
@@ -450,6 +480,7 @@ class Scheduler:
             for name, interval in self._sources.items()
         }
         self.reembedding = ScheduledReembedRecovery()
+        self.legacy_migration = ScheduledLegacySnapshotMigration()
         self.lifecycle = (
             ScheduledLifecyclePlans(interval_s=self._lifecycle_interval_s)
             if self._lifecycle_interval_s is not None
@@ -502,6 +533,11 @@ class Scheduler:
 
     def start(self) -> None:
         """Begin every source's loop. Returns immediately; the loops run until :meth:`aclose`."""
+        migration = asyncio.create_task(
+            self._migrate_legacy_snapshots(), name="migrate:legacy-snapshots"
+        )
+        self._tasks.add(migration)
+        migration.add_done_callback(self._tasks.discard)
         recovery = asyncio.create_task(self._recover_reembedding(), name="recover:reembedding")
         self._tasks.add(recovery)
         recovery.add_done_callback(self._tasks.discard)
@@ -733,6 +769,84 @@ class Scheduler:
             case _:
                 record.runs += 1
                 record.deleted += result.deleted
+
+    async def _migrate_legacy_snapshots(self) -> None:
+        """Migrate legacy retained-source ownership in the background, once, until it is done.
+
+        **Serving never waits for this.** It used to run while the store opened, which kept
+        readiness, search and every tool call behind a pass that takes hours on a large corpus,
+        and made a restart that met another process's migration lease refuse to start. It runs
+        here instead, after serving has begun, and is inspectable as :attr:`legacy_migration`.
+
+        **It retries until a pass finishes with nothing deferred.** A deferral means another
+        process holds a connector's migration lease, which is a state that ends by itself, so
+        the right response is to wait and try again, not to fail. It is announced once per wait
+        rather than once per retry. A pass that fails is counted, named by class only, and
+        retried on a slower cadence. Nothing here ends the task but completion or cancellation:
+        a migration that silently stopped would leave the data half-migrated with no sign of it.
+        """
+        record = self.legacy_migration
+        announced_wait = False
+        try:
+            while True:
+                record.running = True
+                try:
+                    outcome = await self._service.migrate_legacy_snapshots()
+                except asyncio.CancelledError:
+                    raise
+                except (ManiculeError, ValueError, OSError) as exc:
+                    record.failures += 1
+                    record.last_error_type = type(exc).__name__
+                    announced_wait = False
+                    announce(
+                        f"legacy snapshot ownership migration failed ({type(exc).__name__}); "
+                        f"retrying in {LEGACY_MIGRATION_FAILURE_RETRY_S:g}s"
+                    )
+                except Exception as exc:  # noqa: BLE001 - a task that ends is a migration that stopped
+                    # The database driver's own errors are none of the types above, and an
+                    # exception that escapes ends this task unobserved.
+                    record.failures += 1
+                    record.last_error_type = type(exc).__name__
+                    announced_wait = False
+                    announce(
+                        f"legacy snapshot ownership migration failed ({type(exc).__name__} at "
+                        f"{failure_site(exc)}); retrying in {LEGACY_MIGRATION_FAILURE_RETRY_S:g}s"
+                    )
+                else:
+                    record.connectors += outcome.connectors
+                    record.promoted += outcome.promoted
+                    if outcome.failed:
+                        # A connector that failed cost only itself: the pass went on to the
+                        # rest. It is retried, with everything else, on the slower cadence.
+                        record.failures += outcome.failed
+                        record.last_error_type = ",".join(outcome.failure_types)
+                        announced_wait = False
+                        announce(
+                            f"legacy snapshot ownership migration failed for {outcome.failed} "
+                            f"connector(s) ({record.last_error_type}); the others were migrated, "
+                            f"retrying in {LEGACY_MIGRATION_FAILURE_RETRY_S:g}s"
+                        )
+                        record.running = False
+                        await self._sleep(LEGACY_MIGRATION_FAILURE_RETRY_S)
+                        continue
+                    if not outcome.deferred:
+                        record.complete = True
+                        return
+                    record.waits += 1
+                    if not announced_wait:
+                        announced_wait = True
+                        announce(
+                            "legacy snapshot ownership migration is waiting: another process "
+                            "holds a migration lease; retrying every "
+                            f"{LEGACY_MIGRATION_RETRY_S:g}s"
+                        )
+                    record.running = False
+                    await self._sleep(LEGACY_MIGRATION_RETRY_S)
+                    continue
+                record.running = False
+                await self._sleep(LEGACY_MIGRATION_FAILURE_RETRY_S)
+        finally:
+            record.running = False
 
     async def _recover_reembedding(self) -> None:
         """Resume ownerless durable runs once at startup; run status remains authoritative."""
