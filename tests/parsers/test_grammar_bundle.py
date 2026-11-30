@@ -54,6 +54,7 @@ from tests.grammar_support import (
     REQUIRE_BUNDLE_ENV,
     UNREACHABLE_MANIFEST,
     build_bundle,
+    cached_library,
     require_source_grammars,
     source_cache,
 )
@@ -845,7 +846,18 @@ def test_a_grammar_that_cannot_be_loaded_refuses_instead_of_declining(tmp_path: 
     is. In-process this test passes while checking nothing — the same shape as the pre-seed
     that reports success against an empty cache.
     """
-    result = _air_gapped_child(tmp_path / "elsewhere", _PLANT_A_BROKEN_LIBRARY)
+    # The file name is asked of this machine's real cache and handed to the child, which has
+    # nothing to ask: it is air-gapped and its cache is empty. Spelled out in the script it
+    # would be a claim about one pack release — from 1.28 Python's library is
+    # ``libtree_sitter_python_orchard`` — and a broken file under a name the pack does not
+    # read is a file nobody loads, so the child would find the grammar missing and fetch a
+    # working one, and the test would pass while checking nothing.
+    require_source_grammars(("python",))
+    result = _air_gapped_child(
+        tmp_path / "elsewhere",
+        _PLANT_A_BROKEN_LIBRARY,
+        {"MANICULE_TEST_LIBRARY_NAME": cached_library("python").name},
+    )
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
@@ -988,10 +1000,8 @@ def test_a_bundle_cannot_be_built_for_a_language_the_source_lacks(tmp_path: Path
     """A build that half-succeeds is a host that refuses one language for no visible reason."""
     source = tmp_path / "source"
     source.mkdir()
-    shutil.copy2(
-        source_cache() / f"libtree_sitter_python{grammar_bundle.library_suffix()}",
-        source / f"libtree_sitter_python{grammar_bundle.library_suffix()}",
-    )
+    python = cached_library("python")
+    shutil.copy2(python, source / python.name)
 
     with pytest.raises(grammar_bundle.GrammarBundleError) as raised:
         grammar_bundle.build(["python", "rust"], tmp_path / "bundle", source=source)
@@ -1029,12 +1039,8 @@ def test_building_a_bundle_leaves_the_pack_where_it_found_it(
     the per-user cache, and would spend the rest of its life looking for grammars where it has
     never put any.
     """
-    library = f"libtree_sitter_python{grammar_bundle.library_suffix()}"
-    real_cache = source_cache()  # named first: reading it puts the pack back on its default
-    shutil.copy2(
-        real_cache / library,
-        empty_cache / library,
-    )
+    real_library = cached_library("python")  # named first: it puts the pack back on its default
+    shutil.copy2(real_library, empty_cache / real_library.name)
     grammars.configure_pack(
         grammars.DECLARED_LANGUAGES, cache_dir=empty_cache, manifest_url=UNREACHABLE_MANIFEST
     )
@@ -1123,19 +1129,28 @@ directory it never printed.
 
 _PLANT_A_BROKEN_LIBRARY = """
 import json
+import os
 from pathlib import Path
 from manicule.core.errors import ParseError
-from manicule.parsers import grammar_bundle, grammars
+from manicule.parsers import grammars
 
 cache = Path.home() / "grammars"
 cache.mkdir(parents=True)
 # Configured first, then planted where the pack will actually read: from pack 1.15 the
 # libraries sit under a layout below the configured directory, and a file written at the top
 # of it is a file the pack never sees — which would leave this asserting nothing.
-grammars.configure_pack(grammars.DECLARED_LANGUAGES, cache_dir=cache)
+#
+# The manifest is passed back explicitly. `configure_pack` treats `None` as "the default" and
+# clears the variable the parent set, so without this the child is air-gapped only until it
+# configures itself, and a pack that repairs an unloadable library by fetching would do so.
+grammars.configure_pack(
+    grammars.DECLARED_LANGUAGES,
+    cache_dir=cache,
+    manifest_url=os.environ[grammars.MANIFEST_URL_ENV],
+)
 libraries = grammars.cache_directory()
 libraries.mkdir(parents=True, exist_ok=True)
-broken = libraries / f"libtree_sitter_python{grammar_bundle.library_suffix()}"
+broken = libraries / os.environ["MANICULE_TEST_LIBRARY_NAME"]
 broken.write_bytes(b"not a library")
 
 report = {"reported_as_present": grammars.is_available("python")}

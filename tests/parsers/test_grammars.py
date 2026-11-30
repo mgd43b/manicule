@@ -203,7 +203,10 @@ def test_tags_queries_resolve_with_no_grammar_and_no_network(empty_cache: Path) 
 
     assert source is not None
     assert "@definition.function" in source
-    assert grammars.tags_query_source("sql") is None
+    # `dot` and `mermaid` are the declared languages the pack gives no tags query. SQL was
+    # asserted here until 1.28, which added queries for SQL and CSS along with a couple of
+    # hundred other languages; a language that has one is the wrong witness for "none".
+    assert grammars.tags_query_source("dot") is None
 
 
 def test_an_unreachable_manifest_is_reported_with_the_url_it_tried(empty_cache: Path) -> None:
