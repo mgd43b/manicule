@@ -815,6 +815,20 @@ class Scheduler:
                 else:
                     record.connectors += outcome.connectors
                     record.promoted += outcome.promoted
+                    if outcome.failed:
+                        # A connector that failed cost only itself: the pass went on to the
+                        # rest. It is retried, with everything else, on the slower cadence.
+                        record.failures += outcome.failed
+                        record.last_error_type = ",".join(outcome.failure_types)
+                        announced_wait = False
+                        announce(
+                            f"legacy snapshot ownership migration failed for {outcome.failed} "
+                            f"connector(s) ({record.last_error_type}); the others were migrated, "
+                            f"retrying in {LEGACY_MIGRATION_FAILURE_RETRY_S:g}s"
+                        )
+                        record.running = False
+                        await self._sleep(LEGACY_MIGRATION_FAILURE_RETRY_S)
+                        continue
                     if not outcome.deferred:
                         record.complete = True
                         return

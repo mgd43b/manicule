@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import pytest
 from sqlalchemy import select
 
 from manicule.app import results as r
@@ -190,6 +191,28 @@ async def test_the_check_names_no_connector_source_or_path(
     rendered = f"{check.detail} {check.facts} {check.remedy}"
     for private in (document.source, document.source_id, document.uri, str(data_dir)):
         assert private not in rendered
+
+
+async def test_a_failure_to_read_the_state_names_the_class_and_never_the_message(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``doctor`` is reachable through the read-only MCP tool; a driver message is not for it."""
+    from manicule.storage import legacy_snapshots  # noqa: PLC0415 - the seam the check imports from
+
+    async def unreadable(store: SqliteDocStore) -> object:
+        del store
+        message = "unable to open database file /Users/someone/.local/share/manicule/db.sqlite"
+        raise OSError(message)
+
+    monkeypatch.setattr(legacy_snapshots, "legacy_snapshot_status", unreadable)
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+
+    check = _check(await _service(store).doctor())
+
+    assert check.state == "unknown"
+    assert "OSError" in check.detail
+    assert "someone" not in f"{check.detail} {check.facts} {check.remedy}"
 
 
 async def test_a_store_that_is_not_the_sqlite_store_is_ok_and_not_applicable() -> None:

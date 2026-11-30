@@ -2203,6 +2203,7 @@ class _Ingestion:
             store,
             BlobStore(self._runtime.require_engine(), self._runtime.settings.data_dir),
             lease=self._runtime.derived_source_lease,
+            isolate_failures=True,
         )
 
     async def _reembed_components(

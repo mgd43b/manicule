@@ -502,6 +502,40 @@ async def test_a_failed_legacy_migration_is_recorded_by_type_and_retried(
         await scheduler.aclose()
 
 
+async def test_a_pass_with_one_failed_connector_is_recorded_and_retried(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The pass itself finished the healthy connectors, so this is a retry, not a failure."""
+    service, ingestion = service_with({})
+    ingestion.legacy_migration_results = [
+        LegacySnapshotMigration(
+            connectors=2, promoted=1, failed=1, failure_types=("RuntimeError",)
+        ),
+        LegacySnapshotMigration(connectors=1, promoted=1),
+    ]
+    clock = Clock()
+    scheduler = Scheduler(service, {}, sleep=clock.sleep)
+
+    scheduler.start()
+    try:
+        await asyncio.wait_for(clock.arrived.wait(), timeout=5)
+        record = scheduler.legacy_migration
+        assert (record.failures, record.last_error_type, record.promoted) == (
+            1,
+            "RuntimeError",
+            1,
+        )
+        assert record.complete is False
+        assert clock.asked == [LEGACY_MIGRATION_FAILURE_RETRY_S]
+        assert "1 connector(s)" in capsys.readouterr().err
+
+        clock.release()
+        await _until(lambda: record.complete)
+        assert record.promoted == 2
+    finally:
+        await scheduler.aclose()
+
+
 async def test_closing_the_scheduler_cancels_a_blocked_legacy_migration() -> None:
     service, ingestion = service_with({})
     ingestion.legacy_migration_gate = asyncio.Event()

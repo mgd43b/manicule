@@ -1146,6 +1146,36 @@ async def test_the_lease_is_released_when_the_sweep_raises(
     assert lease.held is None
 
 
+async def test_an_isolated_failure_costs_only_its_connector(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry that starts in the same order must get past a connector that always fails."""
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    await _two_connector_corpus(store, blobs)
+    lease = _RecordingLease()
+    get = blobs.get
+
+    async def broken_for_drive(ref: str) -> bytes | None:
+        if lease.held == "drive":
+            raise RuntimeError("synthetic disk failure at /private/path")
+        return await get(ref)
+
+    monkeypatch.setattr(blobs, "get", broken_for_drive)
+
+    migrated = await migrate_legacy_snapshots(store, blobs, lease=lease, isolate_failures=True)
+
+    assert (migrated.failed, migrated.failure_types) == (1, ("RuntimeError",))
+    assert (migrated.promoted, migrated.retained) == (1, 3)
+    assert lease.entered == ["drive", "wiki"]
+    assert lease.held is None
+    wiki = await _legacy_run(store, "wiki")
+    assert wiki.state is AcquisitionRunState.SETTLED
+    still_pending = await legacy_snapshot_status(store)
+    assert not still_pending.complete, "the failed connector is still owed, not forgotten"
+
+
 @pytest.mark.contract
 @pytest.mark.parametrize(
     ("page_size", "fail_on_read"),

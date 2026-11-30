@@ -70,6 +70,8 @@ class LegacySnapshotMigration:
     promoted: int = 0
     resumed: int = 0
     deferred: int = 0
+    failed: int = 0
+    failure_types: tuple[str, ...] = ()
 
     def plus(self, other: LegacySnapshotMigration) -> LegacySnapshotMigration:
         return LegacySnapshotMigration(
@@ -783,6 +785,7 @@ async def migrate_legacy_snapshots(
     *,
     page_size: int = DEFAULT_PAGE_SIZE,
     lease: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
+    isolate_failures: bool = False,
 ) -> LegacySnapshotMigration:
     """Migrate this workspace in bounded keyset pages without opening any connector.
 
@@ -790,6 +793,12 @@ async def migrate_legacy_snapshots(
     that connector's whole sweep. A served process passes its derived-source lease so a sync of
     the same connector waits rather than races the migration, while syncs of other connectors,
     and every read, carry on.
+
+    ``isolate_failures`` makes a connector whose sweep raises cost only itself: the failure is
+    counted in the result (``failed``, and the exception classes in ``failure_types``, never a
+    message) and the pass goes on to the connectors after it. A caller that retries the whole
+    pass in the same order would otherwise never get past a connector that always fails, and
+    every healthy connector behind it would stay unmigrated. Cancellation is never isolated.
     """
     if page_size <= 0:
         msg = "legacy snapshot migration page_size must be positive"
@@ -803,15 +812,22 @@ async def migrate_legacy_snapshots(
         if not sources:
             return result
         for connector in sources:
-            if lease is None:
-                result = result.plus(
-                    await _migrate_connector(store, blobs, connector, page_size=page_size)
-                )
-            else:
-                async with lease(connector):
+            try:
+                if lease is None:
                     result = result.plus(
                         await _migrate_connector(store, blobs, connector, page_size=page_size)
                     )
+                else:
+                    async with lease(connector):
+                        result = result.plus(
+                            await _migrate_connector(store, blobs, connector, page_size=page_size)
+                        )
+            except Exception as exc:
+                if not isolate_failures:
+                    raise
+                result = result.plus(
+                    LegacySnapshotMigration(failed=1, failure_types=(type(exc).__name__,))
+                )
             after = connector
 
 

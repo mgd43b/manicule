@@ -3210,7 +3210,8 @@ queue behind the connector being swept until it finishes, which is the one thing
 that is not invisible to a writer. Deterministic run and item identities make a crash, a restart or a
 repeated pass resume without duplicate ownership. While another process holds a connector's
 lease the pass is retried every minute, so a restart or a rollback inside the lease no longer
-refuses to start. Missing and corrupt files become typed omission counts; no connector is
+refuses to start. A connector whose sweep fails costs only itself: the pass goes on to the connectors
+after it and retries the failed one, with the rest, five minutes later. Missing and corrupt files become typed omission counts; no connector is
 resolved, no publication is changed, and every healthy manifest record is immediately an
 independent blob-GC root.
 

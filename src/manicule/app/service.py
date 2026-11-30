@@ -6821,7 +6821,9 @@ class ApplicationService:
             return r.Check(
                 name="legacy-snapshot-migration",
                 state="unknown",
-                detail=f"migration state could not be read: {type(exc).__name__}: {exc}",
+                # The class only. A storage exception's message can carry a path, a statement
+                # or a bound value, and `doctor` is reachable through the read-only MCP tool.
+                detail=f"migration state could not be read ({type(exc).__name__})",
                 facts={"error_type": type(exc).__name__},
             )
         facts: dict[str, JsonValue] = {
@@ -6843,10 +6845,12 @@ class ApplicationService:
                 name="legacy-snapshot-migration",
                 state="ok",
                 detail=(
-                    f"a background pass is giving retained originals from before snapshots an "
-                    f"owner: {pending}, and {status.journaled} document(s) are recorded so far. "
-                    f"This is expected after an upgrade on an old corpus; serving and reads are "
-                    f"unaffected."
+                    f"a migration lease is held, so a background pass is giving retained "
+                    f"originals from before snapshots an owner: {pending}, and "
+                    f"{status.journaled} document(s) are recorded so far. This is expected "
+                    f"after an upgrade on an old corpus; serving and reads are unaffected. A "
+                    f"lease outlives a writer that just stopped by up to five minutes, so a "
+                    f"count that does not move for longer than that means no pass is running."
                 ),
                 facts=facts,
             )
