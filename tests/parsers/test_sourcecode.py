@@ -382,15 +382,23 @@ async def test_a_language_named_only_by_the_in_repo_table_still_gets_its_symbol(
     assert "prepare_workspace" in {anchor.symbol for anchor in found}
 
 
-async def test_a_language_with_no_symbol_source_still_anchors_exactly(corpus: Path) -> None:
+async def test_a_language_with_no_symbol_source_still_anchors_exactly(
+    corpus: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``symbol=None`` with exact lines is honest and cites correctly.
 
-    SQL has neither a tags query nor an entry in the in-repo table. The degradation has to be
-    the symbol alone — a language that lost its line anchors too would be uncitable, and a
-    language that invented a symbol would be worse.
+    The degradation has to be the symbol alone — a language that lost its line anchors too would
+    be uncitable, and a language that invented a symbol would be worse.
+
+    SQL stands in for the language, with both sources removed. It had neither a tags query nor
+    an entry in the in-repo table until pack 1.28, which gave it a query. The declared languages
+    still without one are ``dot`` and ``mermaid``, and this suite has no fixture for either, so
+    the absence is simulated here rather than found.
     """
     require_grammar("sql")
     raw = fixture(corpus, "absent-symbols.sql")
+    monkeypatch.setattr(grammars, "tags_query", _no_tags_query)
+    monkeypatch.setattr(grammars, "NODE_TYPE_DEFINITIONS", {})
 
     report = await check_fixture(parser(), raw)
     found = await anchors(raw)

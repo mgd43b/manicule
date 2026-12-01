@@ -361,7 +361,7 @@ report_disk_usage
 """
 
 
-_SQL = """-- Totals by region, for the language with no symbol source at all.
+_SQL = """-- Totals by region, for the test that removes every symbol source from a language.
 CREATE TABLE regional_totals (
     region TEXT NOT NULL,
     amount INTEGER NOT NULL DEFAULT 0

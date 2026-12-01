@@ -105,7 +105,7 @@ def test_a_token_file_is_created_private_and_the_result_never_shows_the_token(
     result = login("mail", "--token-file", str(target))
 
     assert result.exit_code == 0, result.output
-    assert google.visits == [200]
+    assert google.settled() == [200]
     assert target.read_text() == REFRESH_TOKEN + "\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert REFRESH_TOKEN not in result.output

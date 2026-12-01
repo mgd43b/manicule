@@ -2004,14 +2004,15 @@ wrong. The query patterns are **compiled into the native library** (the same ~4.
 and are reached through `get_tags_query()`. That is precisely *why* they survive an offline
 install when the grammars do not: they were never separate files to fetch.
 
-Coverage is **71 of the 371 manifest languages** — a minority of the manifest, but it
-includes every language that matters for a code corpus: python, javascript, typescript, tsx,
-go, rust, java, c, cpp, ruby, php, kotlin, swift, scala, lua, r, elixir, dart. Using them
-means symbol extraction matches what the wider tree-sitter ecosystem produces for the same
-file, which is worth more than anything hand-written.
+Coverage is **279 of the 371 manifest languages** as measured on pack 1.28 (this paragraph said
+71 before that release) — most of the manifest, and it includes every language that matters for
+a code corpus: python, javascript, typescript, tsx, go, rust, java, c, cpp, ruby, php, kotlin,
+swift, scala, lua, r, elixir, dart. Using them means symbol extraction matches what the wider
+tree-sitter ecosystem produces for the same file, which is worth more than anything
+hand-written.
 
-**Second, an in-repo node-type table**, for declared languages with no tags query — bash,
-sql, html, css and similar. Its shape:
+**Second, an in-repo node-type table**, for declared languages with no tags query — bash
+and similar. Its shape:
 
 ```
 python:     function_definition → name, class_definition → name
