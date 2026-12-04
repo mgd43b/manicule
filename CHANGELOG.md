@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.33](https://github.com/mgd43b/manicule/compare/v0.2.32...v0.2.33) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** bump the index-affecting-extraction group across 1 directory with 3 updates ([#590](https://github.com/mgd43b/manicule/issues/590)) ([3ec7820](https://github.com/mgd43b/manicule/commit/3ec7820a81c0d8a81752f10cf269d5aeec305028))
+* **deps:** bump the runtime group with 5 updates ([#591](https://github.com/mgd43b/manicule/issues/591)) ([eade644](https://github.com/mgd43b/manicule/commit/eade6446b15bf2ce39c52cd19e5a90b56bda390f))
+
 ## [0.2.32](https://github.com/mgd43b/manicule/compare/v0.2.31...v0.2.32) (2026-11-30)
 
 
