@@ -401,6 +401,44 @@ async def assert_vector_store_is_dimension_agnostic(
         )
 
 
+async def assert_vector_store_ranks_best_first(
+    make_store: Callable[[], VectorStore], chunks: Sequence[Chunk]
+) -> None:
+    """Check that a search returns the nearest rows, all of them, best first, at any depth.
+
+    The dense leg stops widening a search at the first row under its similarity floor. That is
+    only sound if everything a wider search would add ranks below that row; a store that returns
+    rows in another order, or leaves a nearer one out, silently loses results. Give it between a
+    dozen and 64 chunks, and a store configured to search exactly: an approximate or quantized
+    search may miss a neighbor, which is its recall setting rather than a defect here.
+    """
+    dimension = 64
+    _require(
+        12 <= len(chunks) <= dimension,  # noqa: PLR2004 - a dozen, so that a quarter is several
+        f"ranking is judged on between a dozen and {dimension} chunks",
+    )
+    store = make_store()
+    await store.ensure_ready(_fingerprint(dimension))
+    # Row ``n`` differs from the query in the sign of ``n`` components, so each is strictly
+    # further than the one before. Every vector is exactly unit length in binary floating point,
+    # so no store's normalization or rounding can move one and the expected ranking is exact.
+    component = 0.125
+    vectors: list[Vector] = [
+        [-component] * turned + [component] * (dimension - turned) for turned in range(len(chunks))
+    ]
+    await store.upsert(list(chunks), vectors)
+
+    expected = [chunk.id for chunk in chunks]
+    for depth in (len(chunks) // 4, len(chunks)):
+        found = await store.search([component] * dimension, k=depth)
+        scores = [result.score for result in found]
+        _require(scores == sorted(scores, reverse=True), "search must return rows best first")
+        _require(
+            [result.chunk.id for result in found] == expected[:depth],
+            f"a search for {depth} rows must return every nearest row, in order",
+        )
+
+
 async def assert_vector_store_rejects_foreign_vectors(
     make_store: Callable[[], VectorStore],
 ) -> None:
@@ -1700,6 +1738,7 @@ __all__ = [
     "assert_trash_store_contract",
     "assert_vector_store_adopts_rows_verbatim",
     "assert_vector_store_is_dimension_agnostic",
+    "assert_vector_store_ranks_best_first",
     "assert_vector_store_records_vector_checksums",
     "assert_vector_store_rejects_foreign_vectors",
     "assert_version_store_contract",

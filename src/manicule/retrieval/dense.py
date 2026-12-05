@@ -202,8 +202,8 @@ class DenseStage:
             fetched = len(rows)
             # The floor reads only the score, which hydration never changes, and it commutes
             # with the join: both are filters that keep order. Applying it first means a weak
-            # query — the one that escalates to the widest fetch — reads from SQLite only the
-            # rows it could keep, instead of every row it is about to throw away.
+            # query reads from SQLite only the rows it could keep, instead of every row it is
+            # about to throw away.
             above = [row for row in rows if max(row.score, 0.0) >= profile.min_score]
             by_floor = fetched - len(above)
             kept = await self._hydrate(above, split.join)
@@ -212,10 +212,13 @@ class DenseStage:
             if len(kept) >= k:
                 outcome = Shortfall.SATISFIED
                 break
-            if fetched < over_fetch:
-                # The store returned fewer rows than it was asked for, so the predicate admits
-                # no more. Every candidate it can offer has been examined; expanding would ask
-                # the same question again.
+            if by_floor or fetched < over_fetch:
+                # Either way nothing further can count. A row under the floor ends it because the
+                # store returns rows best first, so what a wider fetch would add ranks below
+                # that one: exactly so over an exact search, while an approximate or quantized
+                # one gives up the recall any satisfied search already does (docs/retrieval.md
+                # §4.5). A short fetch ends it because the predicate admits no more. Neither is
+                # a cap firing, which is why both are tested before the budget.
                 outcome = Shortfall.EXHAUSTED_CORPUS
                 break
             if expansions >= config.max_expansions or over_fetch >= config.absolute_row_cap:

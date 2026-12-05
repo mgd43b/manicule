@@ -160,6 +160,16 @@ NOTHING_RESEMBLES: Final = (
     "every passage retrieved sits at or below the level this corpus returns for a question it "
     "has no answer to, so these are its nearest passages rather than relevant ones"
 )
+NOTHING_SCORED: Final = (
+    "no passage shown carries a similarity score, so there is no similarity to say that any "
+    "of them resembles the question"
+)
+"""What is said at ``none`` when the pipeline has a similarity leg and no passage has its score.
+
+The ordinary shape of a question the corpus cannot answer: every dense row fell under the floor
+and what reached the context came from keyword matching alone. :data:`NOTHING_RESEMBLES` is not
+available there, being a claim about similarities that were read.
+"""
 DEFINITION_CITED: Final = (
     "the context contains a glossary entry that explicitly defines a term this question asked "
     "the meaning of, and the citation resolves to it. The score stays where the similarity put "
@@ -526,6 +536,8 @@ def score_confidence(
     # way — the branch chooses a sentence, never a number.
     if band is ConfidenceBand.NONE and SIMILARITY in components:
         reason = DEFINITION_CITED if explicit_definition else NOTHING_RESEMBLES
+    elif band is ConfidenceBand.NONE and dense_leg is not None and not exhausted_budget:
+        reason = DEFINITION_CITED if explicit_definition else NOTHING_SCORED
 
     return Confidence(
         score=score,
@@ -683,6 +695,7 @@ __all__ = [
     "NOISE_SIMILARITY",
     "NOTHING_RESEMBLES",
     "NOTHING_RETRIEVED",
+    "NOTHING_SCORED",
     "RERANK",
     "SIMILARITY",
     "STRONG_SIMILARITY",

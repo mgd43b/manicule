@@ -65,7 +65,8 @@ class Shortfall(StrEnum):
     """``survived >= k``. Nothing to report."""
 
     EXHAUSTED_CORPUS = "exhausted_corpus"
-    """The store holds no more matching rows. The corpus genuinely has that much."""
+    """The store holds no more rows that could count: it ran out of matching rows, or its
+    ranking fell under the similarity floor. The corpus genuinely has that much."""
 
     EXHAUSTED_BUDGET = "exhausted_budget"
     """The caps stopped the search before the store did. **The result is a floor, not an
