@@ -259,6 +259,27 @@ async def test_a_store_that_ranks_in_another_order_is_caught() -> None:
         await assert_vector_store_ranks_best_first(Backwards, chunks)
 
 
+async def test_a_store_that_omits_neighbors_is_caught() -> None:
+    """One row, the same at every depth, is in order and a prefix of itself, and still wrong."""
+
+    class OnlyTheNearest(MemoryVectorStore):
+        @override
+        async def search(
+            self,
+            vector: Vector,
+            k: int,
+            filter: Filter | None = None,
+        ) -> list[Candidate]:
+            return (await super().search(vector, k, filter))[:1]
+
+    document = make_stored_document()
+    chunks = [
+        make_stored_chunk(document, position, f"passage {position}") for position in range(12)
+    ]
+    with pytest.raises(AssertionError, match="every nearest row"):
+        await assert_vector_store_ranks_best_first(OnlyTheNearest, chunks)
+
+
 async def test_a_store_that_guards_its_fingerprint_passes() -> None:
     await assert_vector_store_rejects_foreign_vectors(MemoryVectorStore)
 

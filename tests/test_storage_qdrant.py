@@ -2507,7 +2507,7 @@ async def test_a_server_ranks_best_first(
     try:
         await assert_vector_store_ranks_best_first(lambda: server_store, chunks)
     finally:
-        await _drop(server_store, server_client, 4)
+        await _drop(server_store, server_client, 64)
 
 
 async def _drop(store: QdrantVectorStore, client: AsyncQdrantClient, embed_dimension: int) -> None:

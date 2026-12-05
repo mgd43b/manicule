@@ -214,9 +214,11 @@ class DenseStage:
                 break
             if by_floor or fetched < over_fetch:
                 # Either way nothing further can count. A row under the floor ends it because the
-                # store returns rows best first, so every row a wider fetch would add ranks
-                # below that one. A short fetch ends it because the predicate admits no more.
-                # Neither is a cap firing, which is why both are tested before the budget.
+                # store returns rows best first, so what a wider fetch would add ranks below
+                # that one: exactly so over an exact search, while an approximate or quantized
+                # one gives up the recall any satisfied search already does (docs/retrieval.md
+                # §4.5). A short fetch ends it because the predicate admits no more. Neither is
+                # a cap firing, which is why both are tested before the budget.
                 outcome = Shortfall.EXHAUSTED_CORPUS
                 break
             if expansions >= config.max_expansions or over_fetch >= config.absolute_row_cap:
