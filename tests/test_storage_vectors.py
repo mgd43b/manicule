@@ -65,6 +65,7 @@ from manicule.storage.vectors import (
 from manicule.testing import (
     assert_protocol_signatures,
     assert_vector_store_is_dimension_agnostic,
+    assert_vector_store_ranks_best_first,
     assert_vector_store_records_vector_checksums,
     assert_vector_store_rejects_foreign_vectors,
     assert_vector_store_reuses_by_embedding_input,
@@ -285,6 +286,13 @@ async def test_an_orthogonal_vector_scores_zero_and_ranks_below_a_parallel_one(
 
     assert [candidate.chunk.id for candidate in found] == ["parallel", "orthogonal"]
     assert found[1].score == pytest.approx(0.0)
+
+
+@pytest.mark.contract
+async def test_the_store_ranks_best_first(store: LanceVectorStore) -> None:
+    await assert_vector_store_ranks_best_first(
+        lambda: store, [chunk(f"chunk-{index}", position=index) for index in range(60)]
+    )
 
 
 async def test_upserting_a_chunk_again_replaces_it_rather_than_storing_it_twice(

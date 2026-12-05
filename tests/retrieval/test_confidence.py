@@ -11,6 +11,7 @@ from manicule.retrieval.confidence import (
     DEFINITION_CITED,
     NOISE_SIMILARITY,
     NOTHING_RESEMBLES,
+    NOTHING_SCORED,
     RERANK,
     SIMILARITY,
     STRONG_SIMILARITY,
@@ -152,6 +153,17 @@ def test_no_passage_carrying_a_dense_score_suppresses_similarity() -> None:
 
     assert SIMILARITY in confidence.suppressed
     assert confidence.components.get(SIMILARITY) is None
+    assert confidence.band is ConfidenceBand.NONE
+    assert confidence.reason == NOTHING_SCORED
+
+
+def test_a_cited_definition_with_no_similarity_is_not_called_unmeasured() -> None:
+    """A definition in the context is what the reader is told about, scored passages or none."""
+    confidence = score_confidence(
+        [passage(FIRST, 0, lexical=3.0)], rerank_stage=None, explicit_definition=True
+    )
+
+    assert confidence.reason == DEFINITION_CITED
 
 
 def test_negative_similarities_clamp_to_zero() -> None:

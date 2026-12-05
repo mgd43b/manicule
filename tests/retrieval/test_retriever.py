@@ -17,7 +17,7 @@ from manicule.plugins.registry import ComponentRegistry
 from manicule.retrieval.assembly import ContextAssembler
 from manicule.retrieval.cache import L1QueryCache
 from manicule.retrieval.collapse import CollapseStage
-from manicule.retrieval.confidence import AGREEMENT
+from manicule.retrieval.confidence import AGREEMENT, NOTHING_SCORED
 from manicule.retrieval.dense import DenseStage
 from manicule.retrieval.fusion import RRFStage
 from manicule.retrieval.lexical import LexicalStage
@@ -28,7 +28,7 @@ from manicule.retrieval.retriever import Retriever, build_retriever
 from manicule.retrieval.router import QueryRouter, UtilityKind
 from manicule.retrieval.runner import PipelineRunner
 from manicule.retrieval.tokens import ContextTokenCounter
-from manicule.retrieval.trace import Route
+from manicule.retrieval.trace import Route, Shortfall
 from manicule.retrieval.utility import handlers_for
 from manicule.storage import docstore as docstore_module
 from manicule.storage.docstore import SqliteDocStore
@@ -65,6 +65,7 @@ def _retriever(
     *,
     cache: L1QueryCache | None = None,
     rerank: bool = False,
+    similarities: list[float] | None = None,
     router: QueryRouter | None = None,
     assert_scope: bool = False,
     **overrides: object,
@@ -73,7 +74,7 @@ def _retriever(
     stages: list[object] = [
         DenseStage(
             embedder=HashEmbedder(),
-            vectors=ListVectorStore(chunks),
+            vectors=ListVectorStore(chunks, scores=similarities),
             docstore=store,
             profiles=resolved,
         ),
@@ -361,6 +362,25 @@ async def test_a_query_that_matches_nothing_reports_none_with_a_reason(
     assert result.confidence is not None
     assert result.confidence.band is ConfidenceBand.NONE
     assert result.confidence.reason
+
+
+async def test_a_question_nothing_resembles_is_a_finished_search(store: SqliteDocStore) -> None:
+    """Every dense row under the floor: complete, unsupported, and said in so many words."""
+    document = make_document(source_id="live")
+    await store.upsert_document(document)
+    chunks = [
+        make_chunk(document, position, f"authentication {position}") for position in range(200)
+    ]
+    await store.replace_chunks(document.id, chunks)
+    retriever = _retriever(store, chunks, similarities=[0.1] * len(chunks))
+
+    result = await retriever.retrieve(a_query())
+
+    assert result.candidates, "the lexical leg should still have matched"
+    assert Shortfall.EXHAUSTED_BUDGET.value not in result.trace.incomparable
+    assert result.confidence is not None
+    assert result.confidence.band is ConfidenceBand.NONE
+    assert result.confidence.reason == NOTHING_SCORED
 
 
 async def test_the_trace_names_the_pipeline_that_produced_it(store: SqliteDocStore) -> None:

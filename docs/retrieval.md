@@ -803,9 +803,11 @@ specified rather than left to whoever implements it:
 1. **Expand and retry**, at most twice, each time `k′ ← min(4·k′, absolute_row_cap)`. Four
    because a factor that failed is usually wrong by more than a little, and two expansions
    because a third would cost more than the query is worth.
-2. **Stop when the leg has seen everything.** If `k′` reaches the number of rows the pushed-down
-   predicate admits — the whole table when there is no predicate — every candidate the store can
-   offer has been examined and there is nothing left to expand into.
+2. **Stop when the leg has seen everything that could count.** If `k′` reaches the number of rows
+   the pushed-down predicate admits — the whole table when there is no predicate — every candidate
+   the store can offer has been examined and there is nothing left to expand into. The same holds
+   as soon as a fetch contains a row under `min_score` (§4.5): rows arrive best first, so a wider
+   fetch only adds rows ranked below that one.
 3. **Report, in the trace**: `requested`, `fetched`, `survived`, `expansions`, and one of
    `satisfied | exhausted_corpus | exhausted_budget`.
 
@@ -814,7 +816,7 @@ The three outcomes are not interchangeable and collapsing them is the actual bug
 | Outcome | Means | Is it a defect? |
 |---|---|---|
 | `satisfied` | `survived >= k` | No |
-| `exhausted_corpus` | The store holds no more matching rows | No. The corpus genuinely has that much |
+| `exhausted_corpus` | The store holds no more rows that could count: no more matching rows, or the ranking fell under `min_score` | No. The corpus genuinely has that much |
 | `exhausted_budget` | The caps stopped the search before the store did | **Yes.** The result is a floor, not an answer |
 
 **It never quietly returns fewer than `k` and lets the caller assume the corpus had no more.**
@@ -878,17 +880,24 @@ confidence (§8.4), which is continuous: backend drift nudges a reported number 
 and never changes which passages come back.
 
 **Interaction with over-fetch:** a discarded low-similarity candidate does not count as a
-survivor, so the retry in §4.4 can be triggered by the floor rather than by exclusions. That is
-correct — the leg's job is to produce `k` candidates worth fusing — and the trace distinguishes
-`dropped_by_join` from `dropped_by_min_score`, because one of those means the index is dirty and
-the other means the query is hard.
+survivor, and it also ends the retry in §4.4. The ranking has crossed the floor, so a wider fetch
+has nothing further down it that could survive; `assert_vector_store_ranks_best_first` holds a
+store to the order that depends on. Retrying anyway made a query the corpus answers badly the most
+expensive kind — with the balanced profile, 60, then 240, then 960 rows read and verified — and
+then reported `exhausted_budget` for a shortfall no budget caused. The statement is exact when
+every row is ranked on the score the floor reads. Under an approximate index, or a quantized copy
+choosing the candidates (`storage.md`), a wider fetch also searches harder, so it could in
+principle surface a neighbor above the floor that the narrower one missed; that is the recall
+every satisfied search already runs with, and it is not what the retry is for. The trace
+distinguishes `dropped_by_join` from `dropped_by_min_score`, because one of those means the index
+is dirty and the other means the query is hard.
 
 The floor runs *before* the hydrating join. Both are order-preserving filters and the floor reads
 only the score, which hydration never changes, so the survivors are the same either way; the
-difference is cost. A weak query is the one that escalates to the widest fetch, and floor-first
-means it reads from SQLite only the rows it could keep. The one visible consequence is in the
-trace: a row below the floor is counted in `dropped_by_min_score` and never reaches the join, so
-`dropped_by_join` counts only rows that cleared the floor.
+difference is cost. A weak query is the one whose fetch is mostly rows under the floor, and
+floor-first means it reads from SQLite only the rows it could keep. The one visible consequence is
+in the trace: a row below the floor is counted in `dropped_by_min_score` and never reaches the
+join, so `dropped_by_join` counts only rows that cleared the floor.
 
 ---
 
@@ -1529,9 +1538,9 @@ What is excluded, and why:
 
 **Two states that are not "low".** No retrieval attempted (the router answered directly, §9)
 yields confidence **absent** — not 0.0. Retrieval attempted and nothing found yields the `none`
-band with a reason. The distinction is the one `contracts.md` §1 makes for `Unlocated`: "we did
-not look" and "we looked and there is nothing" are different claims, and a single zero conflates
-them.
+band with a reason, and so does a context in which no passage carries a similarity score. The
+distinction is the one `contracts.md` §1 makes for `Unlocated`: "we did not look" and "we looked
+and there is nothing" are different claims, and a single zero conflates them.
 
 **An `exhausted_budget` leg (§4.4) caps confidence at `medium`,** because the retrieval is known
 to be a floor rather than a result.

@@ -98,6 +98,7 @@ from manicule.testing.contracts import (
     assert_protocol_signatures,
     assert_vector_store_adopts_rows_verbatim,
     assert_vector_store_is_dimension_agnostic,
+    assert_vector_store_ranks_best_first,
     assert_vector_store_records_vector_checksums,
     assert_vector_store_rejects_foreign_vectors,
     assert_vector_store_reuses_by_embedding_input,
@@ -2491,6 +2492,22 @@ def server_store(server_client: AsyncQdrantClient) -> QdrantVectorStore:
         workspace_id=f"{WORKSPACE}-{uuid.uuid4()}",
         collection_prefix=TEST_COLLECTION_PREFIX,
     )
+
+
+@pytest.mark.contract
+async def test_the_store_ranks_best_first(store: QdrantVectorStore) -> None:
+    chunks = [chunk(f"chunk-{index}", position=index) for index in range(60)]
+    await assert_vector_store_ranks_best_first(lambda: store, chunks)
+
+
+async def test_a_server_ranks_best_first(
+    server_store: QdrantVectorStore, server_client: AsyncQdrantClient
+) -> None:
+    chunks = [chunk(f"chunk-{index}", position=index) for index in range(60)]
+    try:
+        await assert_vector_store_ranks_best_first(lambda: server_store, chunks)
+    finally:
+        await _drop(server_store, server_client, 4)
 
 
 async def _drop(store: QdrantVectorStore, client: AsyncQdrantClient, embed_dimension: int) -> None:

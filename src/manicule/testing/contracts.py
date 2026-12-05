@@ -401,6 +401,40 @@ async def assert_vector_store_is_dimension_agnostic(
         )
 
 
+async def assert_vector_store_ranks_best_first(
+    make_store: Callable[[], VectorStore], chunks: Sequence[Chunk]
+) -> None:
+    """Check that a search returns rows best first, and that asking for more only appends.
+
+    The dense leg stops widening a search at the first row under its similarity floor. That is
+    only sound if everything a wider search would add ranks below that row; a store that returns
+    rows in another order silently loses results. Give it at least a dozen chunks, and a store
+    configured to search exactly: an approximate or quantized search trades some of the second
+    property for speed, which is its recall setting rather than a defect here.
+    """
+    _require(len(chunks) >= 12, "ranking cannot be judged on fewer than a dozen chunks")  # noqa: PLR2004
+    store = make_store()
+    await store.ensure_ready(_fingerprint(4))
+    # Each vector turns further from the query than the last, so every similarity is distinct.
+    vectors: list[Vector] = [[1.0, index / 10, 0.0, 0.0] for index in range(len(chunks))]
+    await store.upsert(list(chunks), vectors)
+
+    query: Vector = [1.0, 0.0, 0.0, 0.0]
+    narrow = await store.search(query, k=len(chunks) // 4)
+    wide = await store.search(query, k=len(chunks))
+
+    scores = [result.score for result in wide]
+    _require(scores == sorted(scores, reverse=True), "search must return rows best first")
+    # A prefix of the wider result rather than exactly ``k``: a store may drop a row it cannot
+    # vouch for, and it then drops it from both searches.
+    _require(narrow, "search returned nothing")
+    _require(
+        [result.chunk.id for result in narrow]
+        == [result.chunk.id for result in wide[: len(narrow)]],
+        "a wider search must extend a narrower one, not rank something ahead of its results",
+    )
+
+
 async def assert_vector_store_rejects_foreign_vectors(
     make_store: Callable[[], VectorStore],
 ) -> None:
@@ -1700,6 +1734,7 @@ __all__ = [
     "assert_trash_store_contract",
     "assert_vector_store_adopts_rows_verbatim",
     "assert_vector_store_is_dimension_agnostic",
+    "assert_vector_store_ranks_best_first",
     "assert_vector_store_records_vector_checksums",
     "assert_vector_store_rejects_foreign_vectors",
     "assert_version_store_contract",

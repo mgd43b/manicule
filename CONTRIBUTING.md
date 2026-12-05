@@ -201,6 +201,10 @@ page that does not exist looks exactly like one that does.
 and `assert_vector_store_rejects_foreign_vectors`, which checks it refuses a *different model
 of the same size*. A dimension check alone passes that case and ruins the index.
 
+**A vector store returns rows best first.** `assert_vector_store_ranks_best_first` checks it,
+and that asking for more rows only appends to them. The dense leg stops widening a search at the
+first row under its similarity floor, so a store in another order loses results without raising.
+
 **Nothing embeds text the model will not read.** Every path that embeds stored chunks calls
 `require_within_context` first, and must pass `assert_refuses_oversized_chunks`. This is
 aimed at re-embed, which reads stored `embed_text` without re-chunking, so the chunker's own

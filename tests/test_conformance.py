@@ -34,6 +34,7 @@ from manicule.testing import (
     assert_retrieval_stage_contract,
     assert_vector_store_adopts_rows_verbatim,
     assert_vector_store_is_dimension_agnostic,
+    assert_vector_store_ranks_best_first,
     assert_vector_store_records_vector_checksums,
     assert_vector_store_rejects_foreign_vectors,
     assert_vector_store_reuses_by_embedding_input,
@@ -229,6 +230,33 @@ async def test_a_store_with_a_baked_in_dimension_is_caught() -> None:
     chunks = make_chunks(make_document())
     with pytest.raises((AssertionError, ValueError)):
         await assert_vector_store_is_dimension_agnostic(FixedDimensionVectorStore, chunks)
+
+
+async def test_a_store_that_ranks_best_first_passes() -> None:
+    document = make_stored_document()
+    chunks = [
+        make_stored_chunk(document, position, f"passage {position}") for position in range(12)
+    ]
+    await assert_vector_store_ranks_best_first(MemoryVectorStore, chunks)
+
+
+async def test_a_store_that_ranks_in_another_order_is_caught() -> None:
+    class Backwards(MemoryVectorStore):
+        @override
+        async def search(
+            self,
+            vector: Vector,
+            k: int,
+            filter: Filter | None = None,
+        ) -> list[Candidate]:
+            return list(reversed(await super().search(vector, k, filter)))
+
+    document = make_stored_document()
+    chunks = [
+        make_stored_chunk(document, position, f"passage {position}") for position in range(12)
+    ]
+    with pytest.raises(AssertionError, match="best first"):
+        await assert_vector_store_ranks_best_first(Backwards, chunks)
 
 
 async def test_a_store_that_guards_its_fingerprint_passes() -> None:

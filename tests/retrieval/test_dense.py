@@ -278,11 +278,11 @@ def test_a_floor_above_the_cap_is_refused() -> None:
 async def test_rows_below_the_floor_are_never_read_from_sqlite(
     store: SqliteDocStore, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A weak query escalates to the widest fetch, so it is the one that must not pay for it.
+    """A weak query fetches mostly rows under the floor, so it must not pay to read them.
 
     The floor reads only a score that hydration never changes, so applying it first returns the
     same survivors. What it saves is the authoritative chunk read for every row about to be
-    thrown away — on a deployment, up to 960 rows a round for a query the corpus answers badly.
+    thrown away.
     """
     excluded, live = await _corpus(store, engine)
     vectors = ListVectorStore([*excluded, *live], scores=[0.9] * len(excluded) + [0.9, 0.05, 0.05])
@@ -306,6 +306,101 @@ async def test_rows_below_the_floor_are_never_read_from_sqlite(
     assert [candidate.chunk.id for candidate in produced] == [live[0].id]
     assert live[1].id not in requested
     assert live[2].id not in requested
+
+
+@pytest.mark.parametrize("max_expansions", [0, 2])
+async def test_a_row_under_the_floor_ends_the_widening(
+    store: SqliteDocStore, max_expansions: int
+) -> None:
+    """Rows arrive best first, so nothing below a row under the floor can clear it.
+
+    Widening anyway made the queries a corpus cannot answer the most expensive ones it ran: two
+    more fetches of 4x and 16x the rows, and then a report that the caps had stopped the search,
+    when the floor had. It is not ``exhausted_budget`` even with no expansion left to spend.
+    """
+    document = make_document(source_id="live")
+    await store.upsert_document(document)
+    weak = [make_chunk(document, position, f"authentication {position}") for position in range(200)]
+    await store.replace_chunks(document.id, weak)
+    vectors = ListVectorStore(weak, scores=[0.9] + [0.05] * (len(weak) - 1))
+    stage = DenseStage(
+        embedder=HashEmbedder(),
+        vectors=vectors,
+        docstore=store,
+        profiles=profiles(**SMALL, min_score=0.5),
+        config=DenseConfig(max_expansions=max_expansions),
+    )
+
+    with installed() as frame:
+        produced = await stage.run(a_query(), [])
+        report = DenseReport.model_validate(frame.take_diagnostics())
+
+    assert [candidate.chunk.id for candidate in produced] == [weak[0].id]
+    assert len(vectors.requested) == 1
+    assert report.expansions == 0
+    assert report.dropped_by_min_score == vectors.requested[0] - 1
+    assert report.outcome is Shortfall.EXHAUSTED_CORPUS
+
+
+async def test_a_tail_under_the_floor_ends_the_widening_when_the_join_dropped_the_rest(
+    store: SqliteDocStore, engine: AsyncEngine
+) -> None:
+    """Exclusions above the floor justify a retry only while the ranking is still above it."""
+    excluded, _ = await _corpus(store, engine)
+    filler = make_document(source_id="filler")
+    await store.upsert_document(filler)
+    weak = [make_chunk(filler, position, f"unrelated {position}") for position in range(100)]
+    await store.replace_chunks(filler.id, weak)
+    vectors = ListVectorStore([*excluded, *weak], scores=[0.9] * len(excluded) + [0.05] * len(weak))
+    stage = DenseStage(
+        embedder=HashEmbedder(),
+        vectors=vectors,
+        docstore=store,
+        profiles=profiles(**SMALL, min_score=0.5),
+        config=DenseConfig(overfetch_min=4, overfetch_max=4),
+    )
+
+    with installed() as frame:
+        produced = await stage.run(a_query(), [])
+        report = DenseReport.model_validate(frame.take_diagnostics())
+
+    assert produced == []
+    assert vectors.requested == [12]
+    assert report.dropped_by_join == len(excluded)
+    assert report.outcome is Shortfall.EXHAUSTED_CORPUS
+
+
+async def test_a_fetch_that_ends_exactly_on_the_floor_still_widens(
+    store: SqliteDocStore,
+) -> None:
+    """A row at the floor clears it, so the rows after it still can."""
+    hidden = make_document(source_id="removed")
+    await store.upsert_document(hidden)
+    invisible = [
+        make_chunk(hidden, position, f"authentication x{position}") for position in range(30)
+    ]
+    await store.replace_chunks(hidden.id, invisible)
+    await store.soft_delete_document(hidden.id)
+    document = make_document(source_id="live")
+    await store.upsert_document(document)
+    live = [make_chunk(document, position, f"authentication {position}") for position in range(3)]
+    await store.replace_chunks(document.id, live)
+    vectors = ListVectorStore([*invisible, *live], scores=[0.5] * 33)
+    stage = DenseStage(
+        embedder=HashEmbedder(),
+        vectors=vectors,
+        docstore=store,
+        profiles=profiles(**SMALL, min_score=0.5),
+        config=DenseConfig(overfetch_min=3, overfetch_max=3),
+    )
+
+    with installed() as frame:
+        produced = await stage.run(a_query(), [])
+        report = DenseReport.model_validate(frame.take_diagnostics())
+
+    assert len(produced) == 3
+    assert report.expansions >= 1
+    assert report.outcome is Shortfall.SATISFIED
 
 
 async def test_a_store_with_no_live_count_changes_round_trips_and_not_results(
