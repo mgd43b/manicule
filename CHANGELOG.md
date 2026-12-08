@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.34](https://github.com/mgd43b/manicule/compare/v0.2.33...v0.2.34) (2026-12-08)
+
+
+### Bug Fixes
+
+* restore LanceDB ordering typecheck ([#601](https://github.com/mgd43b/manicule/issues/601)) ([488a6ef](https://github.com/mgd43b/manicule/commit/488a6ef5d30c8f9b792315c5886b365e701e01fd))
+
 ## [0.2.33](https://github.com/mgd43b/manicule/compare/v0.2.32...v0.2.33) (2026-12-08)
 
 
