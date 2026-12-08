@@ -538,6 +538,9 @@ async def _migrate_connector(  # noqa: PLR0912, PLR0915 - resumable lifecycle di
         promotion_policy=SnapshotPromotionPolicy.ALLOW_OMISSIONS,
         _allow_connector_tombstone=True,
     )
+    if run.superseded_at is not None:
+        # A retired run can still occupy the deterministic ID until cleanup drains its rows.
+        return LegacySnapshotMigration(connectors=1, deferred=1)
     if run.state is AcquisitionRunState.SETTLED:
         return LegacySnapshotMigration(connectors=1, resumed=int(prior is not None))
     owner = f"legacy-snapshot-migration-{uuid4().hex}"
@@ -901,6 +904,7 @@ def _legacy_manifest_exists(*, settled: bool | None) -> ColumnElement[bool]:
         models.AcquisitionRun.connector_name == models.Document.source,
         models.AcquisitionRun.source_scope == LEGACY_SCOPE,
         models.AcquisitionRun.scope_inventory_complete.is_(False),
+        models.AcquisitionRun.superseded_at.is_(None),
     )
     if settled is not None:
         state_predicate = models.AcquisitionRun.state == AcquisitionRunState.SETTLED

@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import pytest
 from pydantic import ValidationError
@@ -4481,6 +4481,157 @@ async def test_batched_edges_equal_the_same_edges_applied_one_at_a_time(
     assert counters["retry_count"] == 2
     assert counters["acquired_blob_bytes"] > 0
     assert reference.ledger
+
+
+async def _assert_exact_acquisition_backlog(engine: AsyncEngine) -> None:
+    async with engine.connect() as connection:
+        exact = (
+            await connection.execute(
+                text(
+                    "SELECT r.blob_ref, count(*), b.stored_bytes "
+                    "FROM acquisition_records r JOIN acquisition_runs a ON a.id = r.run_id "
+                    "JOIN blobs b ON b.hash = r.blob_ref "
+                    "WHERE a.state != 'settled' AND r.state IN "
+                    "('discovered', 'acquiring', 'acquired', 'unchanged', 'indexing', 'retry') "
+                    "GROUP BY r.blob_ref, b.stored_bytes ORDER BY r.blob_ref"
+                )
+            )
+        ).all()
+        ledger = (
+            await connection.execute(
+                text(
+                    "SELECT blob_ref, reference_count, stored_bytes "
+                    "FROM acquisition_blob_backlog ORDER BY blob_ref"
+                )
+            )
+        ).all()
+        assert ledger == exact
+        assert await connection.scalar(
+            text("SELECT acquired_blob_bytes FROM acquisition_backlog_capacity")
+        ) == sum(row[2] for row in exact)
+
+
+async def _cancel_cleanup_after_flush(
+    store: SqliteDocStore,
+    cutoff: datetime,
+    before: _Observed,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = acquisition_storage._release_blob_backlog_pins  # pyright: ignore[reportPrivateUsage]
+    flushed = asyncio.Event()
+
+    async def interrupted(session: AsyncSession, *args: Any, **kwargs: Any) -> None:
+        await release(session, *args, **kwargs)
+        await session.flush()
+        flushed.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(acquisition_storage, "_release_blob_backlog_pins", interrupted)
+        cleanup = asyncio.create_task(store.cleanup_acquisition_history(cutoff))
+        try:
+            await asyncio.wait_for(flushed.wait(), 5)
+            assert await _observed(store.engine, store) == before
+        finally:
+            cleanup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cleanup
+
+
+async def test_cleanup_batches_and_settlement_release_only_their_blob_pins(
+    engine: AsyncEngine,
+    data_dir: Path,
+    store: SqliteDocStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acquisition_storage, "MAX_CLEANUP_RECORDS", 2)
+    lease = await _journaled_run(store, 3)
+    shared, old_only = await _put_bodies(BlobStore(engine, data_dir), 2)
+    await store.transition_acquisition_records(
+        lease.id,
+        [
+            *[_edge(index, _DISC, _ACQUIRING) for index in range(3)],
+            _edge(0, _ACQUIRING, _ACQUIRED, blob_hash=shared),
+            _edge(1, _ACQUIRING, _ACQUIRED, blob_hash=old_only),
+            _edge(2, _ACQUIRING, _ACQUIRED, blob_hash=shared, body_index=0),
+        ],
+        **_fence(lease),
+    )
+    await store.complete_snapshot_acquisition(lease.id, **_fence(lease))
+    await store.promote_snapshot_and_commit_watermark(
+        lease.id, expected_scope_fingerprint=lease.scope_fingerprint, **_fence(lease)
+    )
+    assert await store.verify_snapshot_manifest(lease.id)
+    async with engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE acquisition_runs SET superseded_at = updated_at WHERE id = :id"),
+            {"id": lease.id},
+        )
+
+    neighbor = SqliteDocStore(engine, workspace_id="neighbor")
+    await neighbor.ensure_workspace()
+    neighbor_lease = await _journaled_run(neighbor, 1, "neighbor-run")
+    await neighbor.transition_acquisition_records(
+        neighbor_lease.id,
+        [
+            _edge(0, _DISC, _ACQUIRING),
+            RecordEdge(
+                "page-0",
+                _ACQUIRING,
+                _UNCHANGED,
+                blob_ref=shared,
+                acquired_source=_acquired(_body(0), "page-0"),
+            ),
+        ],
+        **_fence(neighbor_lease),
+    )
+    await _assert_exact_acquisition_backlog(engine)
+    before = await _observed(engine, store)
+    cutoff = datetime(2100, 1, 1, tzinfo=UTC)
+
+    await _cancel_cleanup_after_flush(store, cutoff, before, monkeypatch)
+    assert await _observed(engine, store) == before
+    assert await store.verify_snapshot_manifest(lease.id)
+    await _assert_exact_acquisition_backlog(engine)
+
+    assert await store.cleanup_acquisition_history(cutoff) == 0  # The first two records.
+    partial = await _observed(engine, store)
+    assert list(partial.states) == ["page-2"]
+    assert partial.ledger == [(shared, 2, partial.capacity)]
+    assert partial.counters["acquired_blob_bytes"] == partial.capacity
+    pruned_run = await store.get_acquisition_run(lease.id)
+    assert pruned_run is not None
+    assert pruned_run.discovered_count == 1
+    assert pruned_run.metadata_bytes == len(
+        json.dumps(_source("page-2").model_dump(mode="json"), separators=(",", ":")).encode()
+    )
+    assert not await store.verify_snapshot_manifest(lease.id)
+    await _assert_exact_acquisition_backlog(engine)
+
+    assert await store.cleanup_acquisition_history(cutoff) == 1
+    assert await store.get_acquisition_run(lease.id) is None
+    remaining = await _observed(engine, neighbor, neighbor_lease.id)
+    assert remaining.ledger == [(shared, 1, partial.capacity)]
+    await _assert_exact_acquisition_backlog(engine)
+
+    with pytest.raises(AcquisitionConflictError):
+        await neighbor.transition_acquisition_run(
+            neighbor_lease.id,
+            AcquisitionRunState.ACQUIRING,
+            AcquisitionRunState.SETTLED,
+            lease_owner="worker",
+            lease_generation=neighbor_lease.lease_generation + 1,
+            now=_NOW,
+        )
+    assert await _observed(engine, neighbor, neighbor_lease.id) == remaining
+    await neighbor.transition_acquisition_run(
+        neighbor_lease.id,
+        AcquisitionRunState.ACQUIRING,
+        AcquisitionRunState.SETTLED,
+        **_fence(neighbor_lease),
+    )
+    assert (await _observed(engine, neighbor, neighbor_lease.id)).ledger == []
+    await _assert_exact_acquisition_backlog(engine)
 
 
 async def test_a_batch_whose_last_edge_loses_its_compare_and_swap_applies_nothing(

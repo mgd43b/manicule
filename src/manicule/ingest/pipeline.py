@@ -71,6 +71,7 @@ from manicule.connectors.errors import (
     SessionMissingError,
 )
 from manicule.core.acquisition import (
+    DEFAULT_ACQUISITION_HISTORY_S,
     MAX_DISCOVERY_BATCH,
     UNSET,
     AcquiredSource,
@@ -1133,7 +1134,7 @@ class IngestPipeline:
         retain_source_bytes: bool | None = None,
         acquisition_lease_s: float = 300.0,
         acquisition_clock: Callable[[], datetime] | None = None,
-        acquisition_history_s: float = 30 * 24 * 3600.0,
+        acquisition_history_s: float = DEFAULT_ACQUISITION_HISTORY_S,
         acquisition_cleanup_batch: int = 100,
         snapshot_policy: SnapshotPromotionPolicy = SnapshotPromotionPolicy.REQUIRE_COMPLETE,
         mutation_guard: Callable[[], contextlib.AbstractAsyncContextManager[None]] | None = None,

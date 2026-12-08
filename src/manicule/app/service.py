@@ -4277,8 +4277,8 @@ class ApplicationService:
         ``ingest.sweep_interval_s``, and this is the same pass reached by hand — for draining a
         backlog now rather than at the next interval.
 
-        Bounded by ``ingest.sweep_batch``. Running it again resumes, and running it against a
-        clean index is a no-op.
+        The vector pass is bounded by ``ingest.sweep_batch``. It follows acquisition history
+        cleanup, which releases the SQLite writer between pages.
         """
         ingestion = await self._backend.ingestion()
         swept = await ingestion.sweep_vectors(

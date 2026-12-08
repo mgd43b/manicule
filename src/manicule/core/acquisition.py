@@ -29,6 +29,8 @@ and what the live record buffer can grow to. Durable ingest admits a larger sour
 consecutive slices of at most this many, all before the connector is asked for its next page.
 """
 
+DEFAULT_ACQUISITION_HISTORY_S: Final = 30 * 24 * 3600.0
+
 
 class AcquisitionRunState(StrEnum):
     """Forward-only lifecycle of one connector enumeration and its local work."""
@@ -385,6 +387,7 @@ class ManifestVerdicts:
 
 
 __all__ = [
+    "DEFAULT_ACQUISITION_HISTORY_S",
     "MAX_DISCOVERY_BATCH",
     "UNSET",
     "AcquiredSource",

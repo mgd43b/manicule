@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, override
 
 import pytest
+from sqlalchemy import text
 
 from manicule.app.runtime import Runtime
 from manicule.app.service import ApplicationService
@@ -26,6 +27,7 @@ from manicule.container import keys
 from manicule.core.errors import PolicyError
 from manicule.core.ids import document_id
 from manicule.plugins.registry import discover
+from manicule.storage import acquisition
 from tests.fakes import HashEmbedder
 from tests.ingest import fakes
 
@@ -206,6 +208,44 @@ async def test_a_second_background_source_cannot_take_the_neighbor_slot(
         await _within(wiki_gate.wait_for(1), "the second background source after the first")
 
     assert created.indexed
+
+
+async def test_scheduled_sweep_drains_multiple_acquisition_pages(
+    opened: Runtime, service: ApplicationService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = fakes.DictConnector({f"page-{i}": "lighthouse keeper" for i in range(3)}, name=MAIL)
+    for source_id in connector.documents:
+        connector.media_types[source_id] = "text/plain"
+    async with opened.leased_pipeline(MAIL) as pipeline:
+        report = await pipeline.run(connector)
+    assert report.indexed == 3
+
+    engine = opened.require_engine()
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(
+                "UPDATE acquisition_runs SET updated_at = '2000-01-01' WHERE connector_name = :name"
+            ),
+            {"name": MAIL},
+        )
+        records = await connection.scalar(
+            text(
+                "SELECT count(*) FROM acquisition_records r JOIN acquisition_runs a "
+                "ON a.id = r.run_id WHERE a.connector_name = :name"
+            ),
+            {"name": MAIL},
+        )
+    assert records == 3
+    monkeypatch.setattr(acquisition, "MAX_CLEANUP_RECORDS", 1)
+
+    await service.sweep_vectors()
+
+    async with engine.connect() as connection:
+        remaining = await connection.scalar(
+            text("SELECT count(*) FROM acquisition_runs WHERE connector_name = :name"),
+            {"name": MAIL},
+        )
+    assert remaining == 0
 
 
 async def test_a_sync_of_the_authoring_source_itself_still_queues_the_write(

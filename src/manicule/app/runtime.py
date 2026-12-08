@@ -2365,8 +2365,37 @@ class _Ingestion:
             batch=batch,
         )
 
+    async def _drain_acquisition_history(self) -> None:
+        """Catch up on expired journal rows outside the derived publication barrier."""
+        from manicule.core.acquisition import DEFAULT_ACQUISITION_HISTORY_S  # noqa: PLC0415
+        from manicule.storage.docstore import SqliteDocStore  # noqa: PLC0415
+        from manicule.storage.types import utcnow  # noqa: PLC0415
+
+        store = await self._runtime.documents()
+        if not self._runtime.writable or not isinstance(store, SqliteDocStore):
+            return
+        async with self._runtime.maintenance_hold() as hold:
+            if not hold.held:
+                return
+            blobs = await self._runtime.blobs()
+            if not await blobs.reconcile_acquisition_markers():
+                return
+        cutoff = utcnow() - timedelta(seconds=DEFAULT_ACQUISITION_HISTORY_S)
+        while True:
+            async with self._runtime.maintenance_hold() as hold:
+                if not hold.held:
+                    return
+                runs, records = await store.prune_acquisition_history_page(cutoff)
+            if not runs and not records:
+                return
+            # Each page releases SQLite and the backup lock before asking for them again.
+            await asyncio.sleep(0)
+
     async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
         """One bounded pass of the tombstone sweep, the soft-delete purge and blob collection.
+
+        Drain expired acquisition journal pages first, yielding between transactions before
+        taking the derived publication barrier for vector maintenance.
 
         Holds the backup lock shared for the whole pass (:meth:`maintenance_hold`), so a hot
         backup waits for it and a pass that finds a backup running declines with the reason in
@@ -2394,6 +2423,7 @@ class _Ingestion:
             sweep_vectors,
         )
 
+        await self._drain_acquisition_history()
         async with self._runtime.derived_mutation_guard():
             vectors = await self._runtime.vectors()
             if not isinstance(vectors, VectorSweepTarget):

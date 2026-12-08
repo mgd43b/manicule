@@ -635,7 +635,7 @@ class AcquisitionStore(Protocol):
     ) -> bool: ...
 
     async def cleanup_acquisition_history(self, cutoff: datetime, *, limit: int = 100) -> int:
-        """Discard bounded terminal history; never unfinished or retryable work."""
+        """Prune a bounded page of terminal or superseded history and count runs removed."""
         ...
 
     async def complete_snapshot_acquisition(

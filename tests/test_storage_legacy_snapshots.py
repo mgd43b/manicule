@@ -31,7 +31,7 @@ from manicule.core.acquisition import (
 from manicule.core.content import DocumentStatus
 from manicule.core.errors import StorageBusyError
 from manicule.core.sources import DocRef
-from manicule.storage import models
+from manicule.storage import acquisition, models
 from manicule.storage.acquisition import MAX_TRANSITION_BATCH, RecordEdge
 from manicule.storage.blobs import BlobStore, StoredBlob
 from manicule.storage.docstore import SqliteDocStore
@@ -243,6 +243,28 @@ async def _promote_current_document(
         lease_generation=claimed.lease_generation,
         now=utcnow(),
     )
+
+
+async def test_pruned_legacy_run_defers_migration_until_its_id_is_free(
+    engine: AsyncEngine, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteDocStore(engine)
+    await store.ensure_workspace()
+    blobs = BlobStore(engine, data_dir)
+    await _legacy_document(store, blobs, "first", b"first")
+    await _legacy_document(store, blobs, "second", b"second")
+    assert (await migrate_legacy_snapshots(store, blobs)).promoted == 1
+    assert (await legacy_snapshot_status(store)).complete
+
+    monkeypatch.setattr(acquisition, "MAX_CLEANUP_RECORDS", 1)
+    cutoff = utcnow() + timedelta(days=1)
+    assert await store.prune_acquisition_history_page(cutoff) == (0, 1)
+    assert (await legacy_snapshot_status(store)).pending_connectors == 1
+    assert (await migrate_legacy_snapshots(store, blobs)).deferred == 1
+
+    assert await store.prune_acquisition_history_page(cutoff) == (1, 1)
+    assert (await migrate_legacy_snapshots(store, blobs)).promoted == 1
+    assert (await legacy_snapshot_status(store)).complete
 
 
 @pytest.mark.contract
