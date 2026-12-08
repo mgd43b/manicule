@@ -210,7 +210,7 @@ async def test_a_second_background_source_cannot_take_the_neighbor_slot(
     assert created.indexed
 
 
-async def test_scheduled_sweep_drains_multiple_acquisition_pages(
+async def test_acquisition_maintenance_drains_multiple_pages(
     opened: Runtime, service: ApplicationService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     connector = fakes.DictConnector({f"page-{i}": "lighthouse keeper" for i in range(3)}, name=MAIL)
@@ -238,7 +238,7 @@ async def test_scheduled_sweep_drains_multiple_acquisition_pages(
     assert records == 3
     monkeypatch.setattr(acquisition, "MAX_CLEANUP_RECORDS", 1)
 
-    await service.sweep_vectors()
+    await service.drain_acquisition_history()
 
     async with engine.connect() as connection:
         remaining = await connection.scalar(

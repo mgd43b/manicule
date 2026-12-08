@@ -425,6 +425,10 @@ class Ingesting(Protocol):
         """
         ...
 
+    async def drain_acquisition_history(self) -> None:
+        """Prune expired acquisition history, releasing the SQLite writer between pages."""
+        ...
+
     async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
         """Remove the vectors SQLite has already forgotten, and purge expired soft deletes.
 

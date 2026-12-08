@@ -2454,8 +2454,9 @@ until it is hard-deleted.
 a durable sync also journals what it acquired, and `acquisition_records.blob_ref` and
 `acquisition_markers.blob_ref` are roots of their own. The journal's cleanup
 (`cleanup_acquisition_history`) starts pruning a run's rows once the run has been settled for
-30 days. Each durable sync prunes up to 500 journal records. Scheduled maintenance also drains
-expired history in transactions of up to 500 records, releasing the writer between pages.
+30 days. Each durable sync prunes up to 500 journal records. A separate job on
+`ingest.sweep_interval_s` drains expired history in transactions of up to 500 records,
+releasing the writer between pages. Vector and soft-delete maintenance have their own task.
 The first page retires a partially pruned manifest from reuse and rebuild. The file is deleted
 by the first scheduled blob
 collection after **both** have let go: the document's reference, released at the purge (the grace

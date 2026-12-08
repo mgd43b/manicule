@@ -1095,8 +1095,9 @@ class IngestSettings(Section):
     sweep_interval_s: float = Field(
         default=3600.0,
         gt=0,
-        description="How often the vector sweep runs. Scheduled rather than triggered by "
-        "deletion, so a large reconciliation does not produce a sweep storm during a sync.",
+        description="How often the vector sweep and the independent acquisition history cleanup "
+        "run. Scheduled rather than triggered by deletion, so a large reconciliation does not "
+        "produce a sweep storm during a sync.",
     )
     sweep_batch: int = Field(default=1000, ge=1, description="Tombstones retired per sweep pass.")
     watch_debounce_s: float = Field(

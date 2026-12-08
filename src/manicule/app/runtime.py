@@ -2365,7 +2365,7 @@ class _Ingestion:
             batch=batch,
         )
 
-    async def _drain_acquisition_history(self) -> None:
+    async def drain_acquisition_history(self) -> None:
         """Catch up on expired journal rows outside the derived publication barrier."""
         from manicule.core.acquisition import DEFAULT_ACQUISITION_HISTORY_S  # noqa: PLC0415
         from manicule.storage.docstore import SqliteDocStore  # noqa: PLC0415
@@ -2394,9 +2394,6 @@ class _Ingestion:
     async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
         """One bounded pass of the tombstone sweep, the soft-delete purge and blob collection.
 
-        Drain expired acquisition journal pages first, yielding between transactions before
-        taking the derived publication barrier for vector maintenance.
-
         Holds the backup lock shared for the whole pass (:meth:`maintenance_hold`), so a hot
         backup waits for it and a pass that finds a backup running declines with the reason in
         ``blocked_by``. Collection of unreferenced blobs is the last step; it is what turns the
@@ -2423,7 +2420,6 @@ class _Ingestion:
             sweep_vectors,
         )
 
-        await self._drain_acquisition_history()
         async with self._runtime.derived_mutation_guard():
             vectors = await self._runtime.vectors()
             if not isinstance(vectors, VectorSweepTarget):

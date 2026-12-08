@@ -1319,6 +1319,9 @@ class FakeIngestion:
             return StaleSweep(dry_run=True, selected=self.sweep.selected)
         return self.sweep
 
+    async def drain_acquisition_history(self) -> None:
+        """The fake backend has no durable journal to prune."""
+
     async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
         self.vector_sweeps.append((batch, soft_delete_grace_s))
         return self.vector_sweep
