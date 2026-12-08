@@ -619,6 +619,11 @@ class AcquisitionRun(Base):
             "updated_at",
         ),
         Index(
+            "ix_acquisition_runs_supersedes_run_id",
+            "supersedes_run_id",
+            sqlite_where=text("supersedes_run_id IS NOT NULL"),
+        ),
+        Index(
             "ix_acquisition_runs_latest_promoted",
             "workspace_id",
             "connector_name",
@@ -710,6 +715,13 @@ class AcquisitionRecord(Base):
         UniqueConstraint("run_id", "sequence"),
         Index("ix_acquisition_records_run_state_sequence", "run_id", "state", "sequence"),
         Index("ix_acquisition_records_run_blob_state", "run_id", "blob_ref", "state"),
+        Index(
+            "ix_acquisition_records_run_state_blob",
+            "run_id",
+            "state",
+            "blob_ref",
+            sqlite_where=text("blob_ref IS NOT NULL"),
+        ),
         # Leftmost, so deleting a blob checks its RESTRICT without scanning the journal.
         Index("ix_acquisition_records_blob_ref", "blob_ref"),
         Index("ix_acquisition_records_marker_name", "marker_name", unique=True),

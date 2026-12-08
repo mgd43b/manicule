@@ -9,13 +9,27 @@ import json
 import shutil
 import threading
 import weakref
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import wraps
+from itertools import batched
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import TypeAdapter
-from sqlalchemy import and_, case, delete, exists, func, or_, select, text, update
+from sqlalchemy import (
+    and_,
+    bindparam,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import aliased
 
@@ -73,7 +87,7 @@ if TYPE_CHECKING:
     )
     from datetime import datetime
 
-    from sqlalchemy import CursorResult
+    from sqlalchemy import CursorResult, Table
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnElement
 
@@ -184,7 +198,7 @@ def translate_storage_capacity_errors[F: Callable[..., Coroutine[Any, Any, Any]]
         # asyncio.Lock queues managed writers before they open a transaction. Cancellation of a
         # waiter removes it from the queue; cancellation of an owner exits this context only
         # after the operation's session context has rolled back and closed.
-        async with writer_slot(store.engine, operation.__name__):
+        async with writer_slot(store.engine, operation.__name__.removeprefix("_")):
             exhausted = False
             for delay in SQLITE_BUSY_RETRY_DELAYS:
                 if delay:
@@ -276,6 +290,9 @@ Edges, not records: a record moving DISCOVERED to ACQUIRED is two. The bound is 
 call may hold SQLite's single writer slot.
 """
 
+MAX_CLEANUP_RECORDS = 500
+"""Most acquisition records pruned in one housekeeping transaction."""
+
 
 @dataclass(frozen=True, slots=True)
 class RecordEdge:
@@ -330,6 +347,13 @@ _BLOB_BACKLOG_STATES = (
     AcquisitionRecordState.INDEXING,
     AcquisitionRecordState.RETRY,
 )
+_ACTIVE_RECORD_STATES = (
+    AcquisitionRecordState.DISCOVERED,
+    AcquisitionRecordState.ACQUIRING,
+    AcquisitionRecordState.ACQUIRED,
+    AcquisitionRecordState.INDEXING,
+    AcquisitionRecordState.RETRY,
+)
 
 
 class AcquisitionConflictError(ManiculeError):
@@ -351,6 +375,10 @@ class AcquisitionWatermarkConflictError(AcquisitionConflictError):
 def _record_id(run_id: str, source_id: str) -> str:
     payload = f"{len(run_id)}:{run_id}{source_id}".encode()
     return hashlib.blake2b(payload, digest_size=20).hexdigest()
+
+
+def _journal_metadata_bytes(source: JsonValue) -> int:
+    return len(json.dumps(source, sort_keys=True, separators=(",", ":")).encode())
 
 
 def _counter_membership(
@@ -473,50 +501,144 @@ async def _apply_blob_backlog_edge(  # noqa: PLR0912 - one atomic old/new pin ed
         run.acquired_blob_bytes += new_pin.stored_bytes
 
 
-async def _rebuild_blob_backlog(session: AsyncSession) -> None:
-    """Repair the exact ledger after a bounded bulk transition or migration-era takeover.
-
-    The global capacity total is resynchronized from the rebuilt ledger in the same breath. A
-    bulk transition changes records without passing through the per-edge decrements that keep
-    that singleton exact, so rebuilding only the rows left it pinned at whatever the unsettled
-    records had once held, and a later admission was refused against capacity nothing used.
-    """
-    await session.execute(delete(models.AcquisitionBlobBacklog))
-    await session.execute(
-        sqlite_insert(models.AcquisitionBlobBacklog).from_select(
-            ("blob_ref", "reference_count", "stored_bytes"),
-            select(
-                models.AcquisitionRecord.blob_ref,
-                func.count(),
-                models.Blob.stored_bytes,
-            )
-            .join(
-                models.AcquisitionRun, models.AcquisitionRun.id == models.AcquisitionRecord.run_id
-            )
-            .join(models.Blob, models.Blob.hash == models.AcquisitionRecord.blob_ref)
-            .where(
-                models.AcquisitionRun.state != AcquisitionRunState.SETTLED,
-                models.AcquisitionRecord.blob_ref.is_not(None),
-                models.AcquisitionRecord.state.in_(_BLOB_BACKLOG_STATES),
-            )
-            .group_by(models.AcquisitionRecord.blob_ref, models.Blob.stored_bytes),
+async def _rebuild_blob_backlog(
+    session: AsyncSession, *, refs: tuple[str, ...] | None = None
+) -> None:
+    """Recompute refcounts for repair, optionally restricted to known affected blobs."""
+    record = models.AcquisitionRecord
+    run = models.AcquisitionRun
+    blob = models.Blob
+    pin = models.AcquisitionBlobBacklog
+    capacity = models.AcquisitionBacklogCapacity
+    source = (
+        select(record.blob_ref, func.count(), blob.stored_bytes)
+        .join(run, run.id == record.run_id)
+        .join(blob, blob.hash == record.blob_ref)
+        .where(
+            run.state != AcquisitionRunState.SETTLED,
+            record.blob_ref.is_not(None),
+            record.state.in_(_BLOB_BACKLOG_STATES),
         )
+        .group_by(record.blob_ref, blob.stored_bytes)
     )
-    total = (
-        await session.execute(
-            select(func.coalesce(func.sum(models.AcquisitionBlobBacklog.stored_bytes), 0))
-        )
-    ).scalar_one()
+    remove = delete(pin)
+    total = select(func.coalesce(func.sum(pin.stored_bytes), 0))
+    previous_bytes = 0
+    if refs is not None:
+        source = source.where(record.blob_ref.in_(refs))
+        remove = remove.where(pin.blob_ref.in_(refs))
+        total = total.where(pin.blob_ref.in_(refs))
+        previous_bytes = (await session.execute(total)).scalar_one()
+    await session.execute(remove)
     await session.execute(
-        update(models.AcquisitionBacklogCapacity)
-        .where(models.AcquisitionBacklogCapacity.id == 1)
-        .values(acquired_blob_bytes=total)
+        sqlite_insert(pin).from_select(("blob_ref", "reference_count", "stored_bytes"), source)
+    )
+    new_bytes = (await session.execute(total)).scalar_one()
+    total_bytes = (
+        new_bytes if refs is None else capacity.acquired_blob_bytes + new_bytes - previous_bytes
+    )
+    await session.execute(
+        update(capacity).where(capacity.id == 1).values(acquired_blob_bytes=total_bytes)
     )
 
 
 async def rebuild_acquisition_blob_backlog(session: AsyncSession) -> None:
-    """Reconcile the global acquired-blob capacity ledger after a bulk run transition."""
+    """Repair the global acquired-blob capacity ledger in a writer transaction."""
     await _rebuild_blob_backlog(session)
+
+
+async def _release_blob_backlog_pins(
+    session: AsyncSession,
+    references: Mapping[str, int],
+    *,
+    run: models.AcquisitionRun | None = None,
+) -> None:
+    """Remove a batch of references under the same writer lock as its journal mutation.
+
+    When a run remains live, its byte total drops only for blobs it no longer pins. Look for
+    those remaining references after the journal mutation, with an indexed existence check.
+    """
+    if not references:
+        return
+    capacity = await session.get(models.AcquisitionBacklogCapacity, 1)
+    if capacity is None:  # pragma: no cover - migrated databases always carry the singleton
+        raise AcquisitionConflictError("acquisition backlog capacity ledger is unavailable")
+    record = models.AcquisitionRecord
+    pin = models.AcquisitionBlobBacklog
+    for refs in batched(references, MAX_TRANSITION_BATCH):
+        still_pinned_in_run = (
+            literal(False)
+            if run is None
+            else exists().where(
+                record.run_id == run.id,
+                record.blob_ref == pin.blob_ref,
+                record.state.in_(_BLOB_BACKLOG_STATES),
+            )
+        )
+        query = select(
+            pin.blob_ref, pin.reference_count, pin.stored_bytes, still_pinned_in_run
+        ).where(pin.blob_ref.in_(refs))
+        rows = (await session.execute(query)).all()
+        if len(rows) != len(refs):
+            raise AcquisitionConflictError("acquisition backlog ledger is inconsistent")
+        unpinned: list[str] = []
+        decremented: list[dict[str, str | int]] = []
+        for blob_ref, reference_count, stored_bytes, still_pinned in rows:
+            remaining = reference_count - references[blob_ref]
+            if remaining < 0:
+                raise AcquisitionConflictError("acquisition backlog ledger is inconsistent")
+            if run is not None and not still_pinned:
+                run.acquired_blob_bytes -= stored_bytes
+            if remaining:
+                decremented.append({"target_ref": blob_ref, "pins_remaining": remaining})
+            else:
+                unpinned.append(blob_ref)
+                capacity.acquired_blob_bytes -= stored_bytes
+        if unpinned:
+            await session.execute(
+                delete(pin)
+                .where(pin.blob_ref.in_(unpinned))
+                .execution_options(synchronize_session=False)
+            )
+        if decremented:
+            await session.execute(
+                update(cast("Table", pin.__table__))
+                .where(pin.blob_ref == bindparam("target_ref"))
+                .values(reference_count=bindparam("pins_remaining")),
+                decremented,
+            )
+
+
+async def _blob_backlog_references(
+    session: AsyncSession, *conditions: ColumnElement[bool]
+) -> dict[str, int]:
+    record = models.AcquisitionRecord
+    rows = await session.execute(
+        select(record.blob_ref, func.count())
+        .where(record.blob_ref.is_not(None), *conditions)
+        .group_by(record.state, record.blob_ref)
+    )
+    references: Counter[str] = Counter()
+    for blob_ref, count in rows:
+        references[blob_ref] += count
+    return dict(references)
+
+
+async def release_workspace_acquisition_backlog(session: AsyncSession, workspace_id: str) -> None:
+    """Drop pins before a reset settles all unfinished runs in this workspace."""
+    run = models.AcquisitionRun
+    await _release_blob_backlog_pins(
+        session,
+        await _blob_backlog_references(
+            session,
+            models.AcquisitionRecord.run_id.in_(
+                select(run.id).where(
+                    run.workspace_id == workspace_id, run.state != AcquisitionRunState.SETTLED
+                )
+            ),
+            models.AcquisitionRecord.state.in_(_BLOB_BACKLOG_STATES),
+        ),
+    )
 
 
 def _run(row: models.AcquisitionRun) -> AcquisitionRun:
@@ -862,7 +984,7 @@ async def snapshot_manifest_matches(session: AsyncSession, run_id: str, expected
     return await _manifest_matches(session, run_id, expected)
 
 
-async def settle_published_snapshot(
+async def settle_published_snapshot(  # noqa: PLR0915 - one atomic publication handoff
     session: AsyncSession,
     *,
     workspace_id: str,
@@ -871,6 +993,7 @@ async def settle_published_snapshot(
     expected_item_count: int,
     derived_generation_identity: str,
     now: datetime,
+    repair_legacy_handoff: bool = False,
 ) -> None:
     """Retire exactly the acquisition work proven by a published generation.
 
@@ -937,6 +1060,16 @@ async def settle_published_snapshot(
     ).scalar_one()
     if record_count != run.discovered_count or evidence_count != expected_item_count:
         raise AcquisitionConflictError("published generation inventory does not match its snapshot")
+
+    references: dict[str, int] = {}
+    if run.state != AcquisitionRunState.SETTLED:
+        references = await _blob_backlog_references(
+            session,
+            models.AcquisitionRecord.run_id == run_id,
+            models.AcquisitionRecord.state.in_(_BLOB_BACKLOG_STATES),
+        )
+        if not repair_legacy_handoff:
+            await _release_blob_backlog_pins(session, references)
 
     # RETRY is eligible only when the publication boundary has already validated retained
     # evidence and a replacement for every manifest member. Missing-byte retries can never
@@ -1035,7 +1168,12 @@ async def settle_published_snapshot(
     run.state = AcquisitionRunState.SETTLED
     run.diagnostic = None
     run.updated_at = now
-    await _rebuild_blob_backlog(session)
+    if repair_legacy_handoff and references:
+        # A legacy handoff can have recorded settlement in the ledger without settling the run.
+        # Recompute just the hashes it could have affected, after it no longer pins them.
+        await session.flush()
+        for refs in batched(references, MAX_TRANSITION_BATCH):
+            await _rebuild_blob_backlog(session, refs=refs)
     latest_promoted = (
         await session.execute(
             select(models.AcquisitionRun.id)
@@ -1794,7 +1932,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
             msg = "sequence must not be negative"
             raise ValueError(msg)
         source_json = source.model_dump(mode="json")
-        encoded_bytes = len(json.dumps(source_json, sort_keys=True, separators=(",", ":")).encode())
+        encoded_bytes = _journal_metadata_bytes(source_json)
         async with self._sessions() as session:
             run = await self._required_run_row(session, run_id)
             self._require_live_lease(run, lease_owner, lease_generation, now)
@@ -2035,10 +2173,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 if matched is None and all(item[0].source_id != source.source_id for item in novel):
                     novel.append((source, source_json))
 
-            encoded_bytes = sum(
-                len(json.dumps(source_json, sort_keys=True, separators=(",", ":")).encode())
-                for _, source_json in novel
-            )
+            encoded_bytes = sum(_journal_metadata_bytes(source_json) for _, source_json in novel)
             record_count = len(novel)
             if record_count:
                 self._require_disk_headroom(requested_bytes=encoded_bytes)
@@ -2481,15 +2616,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                         .select_from(models.AcquisitionRecord)
                         .where(
                             models.AcquisitionRecord.run_id == run_id,
-                            models.AcquisitionRecord.state.in_(
-                                (
-                                    AcquisitionRecordState.DISCOVERED,
-                                    AcquisitionRecordState.ACQUIRING,
-                                    AcquisitionRecordState.ACQUIRED,
-                                    AcquisitionRecordState.INDEXING,
-                                    AcquisitionRecordState.RETRY,
-                                )
-                            ),
+                            models.AcquisitionRecord.state.in_(_ACTIVE_RECORD_STATES),
                         )
                     )
                 ).scalar_one()
@@ -2509,6 +2636,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                         models.AcquisitionRun.id == run_id,
                         models.AcquisitionRun.workspace_id == self._workspace_id,
                         models.AcquisitionRun.state == expected,
+                        models.AcquisitionRun.superseded_at.is_(None),
                         models.AcquisitionRun.lease_owner == lease_owner,
                         models.AcquisitionRun.lease_generation == lease_generation,
                         models.AcquisitionRun.lease_expires_at > now,
@@ -2521,8 +2649,16 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 raise AcquisitionConflictError(msg)
             run = await self._required_run_row(session, run_id)
             if target is AcquisitionRunState.SETTLED:
+                # With no active records, only retained UNCHANGED records still pin blobs.
+                await _release_blob_backlog_pins(
+                    session,
+                    await _blob_backlog_references(
+                        session,
+                        models.AcquisitionRecord.run_id == run_id,
+                        models.AcquisitionRecord.state == AcquisitionRecordState.UNCHANGED,
+                    ),
+                )
                 run.acquired_blob_bytes = 0
-                await _rebuild_blob_backlog(session)
             return _run(run)
 
     async def list_acquisition_records(
@@ -2857,10 +2993,8 @@ class AcquisitionJournalMixin(WorkspaceScoped):
         """Settle every acquired record of an ``INDEXING`` run in one set-based transaction.
 
         The end state is what moving each ``ACQUIRED`` (or ``INDEXING``) record through
-        ``INDEXING`` to ``SETTLED`` one transaction at a time produces, and the run aggregates
-        and the global blob-backlog ledger are recomputed exactly from the records rather than
-        patched edge by edge. That is the whole point: a run with hundreds of thousands of
-        records settles in one statement instead of one writer transaction per edge. Records in
+        ``INDEXING`` to ``SETTLED`` one transaction at a time produces. The run aggregates
+        and blob-backlog ledger change only for the records that settle. Records in
         any other state (``RETRY`` above all) are left exactly as they are, and evidence is
         never touched, so retained ownership stays available to a connector-free rebuild.
 
@@ -2874,22 +3008,26 @@ class AcquisitionJournalMixin(WorkspaceScoped):
             if run.state is not AcquisitionRunState.INDEXING:
                 msg = f"acquisition run {run_id!r} is not indexing"
                 raise AcquisitionConflictError(msg)
+            record = models.AcquisitionRecord
+            settling = (
+                record.run_id == run_id,
+                record.state.in_(
+                    (AcquisitionRecordState.ACQUIRED, AcquisitionRecordState.INDEXING)
+                ),
+            )
+            references = await _blob_backlog_references(session, *settling)
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
-                    update(models.AcquisitionRecord)
-                    .where(
-                        models.AcquisitionRecord.run_id == run_id,
-                        models.AcquisitionRecord.workspace_id == self._workspace_id,
-                        models.AcquisitionRecord.state.in_(
-                            (AcquisitionRecordState.ACQUIRED, AcquisitionRecordState.INDEXING)
-                        ),
-                    )
+                    update(record)
+                    .where(*settling)
                     .values(state=AcquisitionRecordState.SETTLED, diagnostic=None, updated_at=now)
                     .execution_options(synchronize_session=False)
                 ),
             )
-            await self._refresh_counters(session, run)
+            await _release_blob_backlog_pins(session, references, run=run)
+            run.indexed_count += result.rowcount
+            run.updated_at = utcnow()
             return int(result.rowcount)
 
     @translate_storage_capacity_errors
@@ -3098,6 +3236,15 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                     missing_evidence = or_(
                         models.AcquisitionRecord.blob_ref.is_(None),
                         models.AcquisitionRecord.acquired_source.is_(None),
+                    )
+                    await _release_blob_backlog_pins(
+                        session,
+                        await _blob_backlog_references(
+                            session,
+                            models.AcquisitionRecord.run_id == run_id,
+                            models.AcquisitionRecord.state == AcquisitionRecordState.RETRY,
+                            missing_evidence,
+                        ),
                     )
                     await session.execute(
                         update(models.AcquisitionRecord)
@@ -3356,98 +3503,156 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 raise AcquisitionConflictError(msg)
             return True
 
-    @translate_storage_capacity_errors
-    async def cleanup_acquisition_history(self, cutoff: datetime, *, limit: int = 100) -> int:
-        """Remove old settled/superseded journal history in bounded batches.
+    def _cleanup_history_eligibility(self, cutoff: datetime) -> tuple[ColumnElement[bool], ...]:
+        run = models.AcquisitionRun
+        record = models.AcquisitionRecord
+        replacement = aliased(run)
+        return (
+            run.workspace_id == self._workspace_id,
+            run.updated_at < cutoff,
+            ~exists().where(models.AcquisitionMarker.run_id == run.id),
+            ~exists().where(
+                replacement.supersedes_run_id == run.id,
+                replacement.state != AcquisitionRunState.SETTLED,
+                replacement.acquisition_completed_at.is_(None),
+            ),
+            ~exists().where(models.DerivedGeneration.snapshot_run_id == run.id),
+            ~exists().where(models.DerivedGenerationSnapshot.run_id == run.id),
+            or_(
+                run.superseded_at.is_not(None),
+                and_(
+                    run.state == AcquisitionRunState.SETTLED,
+                    ~exists().where(
+                        record.run_id == run.id,
+                        record.state.in_(_ACTIVE_RECORD_STATES),
+                    ),
+                ),
+            ),
+        )
 
-        Deleting a run cascades to its records. A retained blob becomes eligible for the
-        existing mark-and-sweep collector only when publications and version history also no
-        longer reference it. Active records exclude an authoritative settled run from cleanup;
-        they do not preserve a superseded run forever because its fenced work cannot progress.
+    async def cleanup_acquisition_history(self, cutoff: datetime, *, limit: int = 100) -> int:
+        runs, _ = await self.prune_acquisition_history_page(cutoff, limit=limit)
+        return runs
+
+    async def prune_acquisition_history_page(
+        self, cutoff: datetime, *, limit: int = 100
+    ) -> tuple[int, int]:
+        """Delete up to ``limit`` old runs and at most MAX_CLEANUP_RECORDS journal rows.
+
+        If a run needs several batches, the first retires its manifest so it cannot be
+        reused or bound into a rebuild after any of its evidence has been removed. The
+        remaining records keep their blob references until a later cleanup pass. Return
+        the number of runs and records removed, including progress on partially pruned runs.
         """
         if limit < 1:
             msg = "cleanup limit must be positive"
             raise ValueError(msg)
-        async with self._sessions.begin() as session:
-            replacement = aliased(models.AcquisitionRun)
-            run_ids = (
-                (
-                    await session.execute(
-                        select(models.AcquisitionRun.id)
-                        .where(
-                            models.AcquisitionRun.workspace_id == self._workspace_id,
-                            models.AcquisitionRun.updated_at < cutoff,
-                            ~exists(
-                                select(models.AcquisitionMarker.name).where(
-                                    models.AcquisitionMarker.run_id == models.AcquisitionRun.id
-                                )
-                            ),
-                            ~exists(
-                                select(replacement.id).where(
-                                    replacement.supersedes_run_id == models.AcquisitionRun.id,
-                                    replacement.state != AcquisitionRunState.SETTLED,
-                                    replacement.acquisition_completed_at.is_(None),
-                                )
-                            ),
-                            ~exists(
-                                select(models.DerivedGeneration.id).where(
-                                    models.DerivedGeneration.snapshot_run_id
-                                    == models.AcquisitionRun.id
-                                )
-                            ),
-                            ~exists(
-                                select(models.DerivedGenerationSnapshot.run_id).where(
-                                    models.DerivedGenerationSnapshot.run_id
-                                    == models.AcquisitionRun.id
-                                )
-                            ),
-                            or_(
-                                models.AcquisitionRun.superseded_at.is_not(None),
-                                and_(
-                                    models.AcquisitionRun.state == AcquisitionRunState.SETTLED,
-                                    ~exists(
-                                        select(models.AcquisitionRecord.id).where(
-                                            models.AcquisitionRecord.run_id
-                                            == models.AcquisitionRun.id,
-                                            models.AcquisitionRecord.state.in_(
-                                                (
-                                                    AcquisitionRecordState.DISCOVERED,
-                                                    AcquisitionRecordState.ACQUIRING,
-                                                    AcquisitionRecordState.ACQUIRED,
-                                                    AcquisitionRecordState.INDEXING,
-                                                    AcquisitionRecordState.RETRY,
-                                                )
-                                            ),
-                                        )
-                                    ),
-                                ),
-                            ),
-                        )
-                        .order_by(models.AcquisitionRun.updated_at, models.AcquisitionRun.id)
-                        .limit(limit)
-                    )
+        run = models.AcquisitionRun
+        # Finding old, unprotected runs can skip a lot of history. Do it before taking the
+        # writer slot, then recheck the small candidate set under BEGIN IMMEDIATE.
+        async with self._sessions() as session:
+            candidates = (
+                await session.scalars(
+                    select(run.id)
+                    .where(*self._cleanup_history_eligibility(cutoff))
+                    .order_by(run.updated_at, run.id)
+                    .limit(min(limit, MAX_CLEANUP_RECORDS))
                 )
-                .scalars()
-                .all()
-            )
-            if not run_ids:
-                return 0
-            result = cast(
-                "CursorResult[Any]",
-                await session.execute(
-                    delete(models.AcquisitionRun).where(
-                        models.AcquisitionRun.workspace_id == self._workspace_id,
-                        models.AcquisitionRun.id.in_(run_ids),
-                        or_(
-                            models.AcquisitionRun.state == AcquisitionRunState.SETTLED,
-                            models.AcquisitionRun.superseded_at.is_not(None),
+            ).all()
+        if not candidates:
+            return 0, 0
+        return await self._cleanup_acquisition_history(cutoff, candidates)
+
+    @translate_storage_capacity_errors
+    async def _cleanup_acquisition_history(
+        self, cutoff: datetime, candidates: Sequence[str]
+    ) -> tuple[int, int]:
+        run_model = models.AcquisitionRun
+        record = models.AcquisitionRecord
+        async with self._sessions.begin() as session:
+            await self._begin_capacity_guard(session)
+            runs = (
+                await session.scalars(
+                    select(run_model)
+                    .where(run_model.id.in_(candidates), *self._cleanup_history_eligibility(cutoff))
+                    .order_by(run_model.updated_at, run_model.id)
+                )
+            ).all()
+            remaining = MAX_CLEANUP_RECORDS
+            removed = 0
+            references: Counter[str] = Counter()
+            for run in runs:
+                records = await session.execute(
+                    delete(record)
+                    .where(
+                        record.id.in_(
+                            select(record.id)
+                            .where(record.run_id == run.id)
+                            .order_by(record.sequence)
+                            .limit(remaining)
+                        )
+                    )
+                    .returning(record.blob_ref, record.state, record.source_record)
+                    .execution_options(synchronize_session=False)
+                )
+                rows = records.all()
+                pins = Counter(
+                    blob_ref
+                    for blob_ref, state, _source in rows
+                    if blob_ref is not None and state in _BLOB_BACKLOG_STATES
+                )
+                had_live_pins = run.state != AcquisitionRunState.SETTLED
+                remaining -= len(rows)
+                if remaining == 0 and await session.scalar(
+                    select(exists().where(record.run_id == run.id))
+                ):
+                    await self._retire_pruned_run(
+                        session,
+                        run,
+                        pins if had_live_pins else {},
+                        removed_records=len(rows),
+                        removed_metadata=sum(
+                            _journal_metadata_bytes(source) for _, _, source in rows
                         ),
                     )
-                ),
+                    break
+                if had_live_pins:
+                    references.update(pins)
+                await session.delete(run)
+                removed += 1
+                if remaining == 0:
+                    break
+            await _release_blob_backlog_pins(session, references)
+        return removed, MAX_CLEANUP_RECORDS - remaining
+
+    @staticmethod
+    async def _retire_pruned_run(
+        session: AsyncSession,
+        run: models.AcquisitionRun,
+        pins: Mapping[str, int],
+        *,
+        removed_records: int,
+        removed_metadata: int,
+    ) -> None:
+        updated_at = run.updated_at
+        await _release_blob_backlog_pins(session, pins, run=run)
+        await session.execute(
+            update(models.AcquisitionRun)
+            .where(models.AcquisitionRun.id == run.id)
+            .values(
+                promoted_at=None,
+                watermark_committed_at=None,
+                membership_hash=None,
+                superseded_at=run.superseded_at or utcnow(),
+                lease_owner=None,
+                lease_expires_at=None,
+                # These totals also drive admission for every unfinished run.
+                discovered_count=max(0, run.discovered_count - removed_records),
+                metadata_bytes=max(0, run.metadata_bytes - removed_metadata),
+                # Keep this run eligible for the next cleanup pass.
+                updated_at=updated_at,
             )
-            if result.rowcount:
-                await _rebuild_blob_backlog(session)
-            return result.rowcount
+        )
 
     async def _fence_acquisition_mutation(
         self, session: AsyncSession, fence: AcquisitionFence
@@ -3645,7 +3850,6 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 .join(models.Blob, models.Blob.hash == live_blob_hashes.c.hash)
             )
         ).scalar_one()
-        await _rebuild_blob_backlog(session)
         run.updated_at = utcnow()
 
     @staticmethod

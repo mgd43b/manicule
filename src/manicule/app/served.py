@@ -554,6 +554,12 @@ class Scheduler:
             )
             self._tasks.add(sweeping)
             sweeping.add_done_callback(self._tasks.discard)
+            pruning = asyncio.create_task(
+                self._run_acquisition_history_cleanup(self._sweep_interval_s),
+                name="schedule:acquisition-history",
+            )
+            self._tasks.add(pruning)
+            pruning.add_done_callback(self._tasks.discard)
         for name, interval in self._sources.items():
             task = asyncio.create_task(self._run(name, interval), name=f"schedule:{name}")
             self._tasks.add(task)
@@ -626,6 +632,18 @@ class Scheduler:
                     record.last_error_type = (
                         str(error.get("type", "")) if isinstance(error, dict) else ""
                     )
+
+    async def _run_acquisition_history_cleanup(self, interval_s: float) -> None:
+        """Drain expired journals independently of vector and document maintenance."""
+        while True:
+            await self._sleep(interval_s)
+            try:
+                await self._service.drain_acquisition_history()
+            except Exception as exc:  # noqa: BLE001 - retry driver errors on the next interval
+                announce(
+                    f"scheduled acquisition history cleanup failed ({type(exc).__name__} at "
+                    f"{failure_site(exc)}). The next pass is in {interval_s:g}s."
+                )
 
     async def _run_sweep(self, interval_s: float) -> None:
         """Remove the vectors SQLite has already forgotten, on cadence, forever.

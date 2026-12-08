@@ -2453,12 +2453,16 @@ until it is hard-deleted.
 **When the file is actually gone.** Clearing the references is necessary and not sufficient:
 a durable sync also journals what it acquired, and `acquisition_records.blob_ref` and
 `acquisition_markers.blob_ref` are roots of their own. The journal's cleanup
-(`cleanup_acquisition_history`) removes a run's rows once the run has been settled for 30 days,
-and it runs at the start of each durable sync. The file is deleted by the first scheduled blob
+(`cleanup_acquisition_history`) starts pruning a run's rows once the run has been settled for
+30 days. Each durable sync prunes up to 500 journal records. A separate job on
+`ingest.sweep_interval_s` drains expired history in transactions of up to 500 records,
+releasing the writer between pages. Vector and soft-delete maintenance have their own task.
+The first page retires a partially pruned manifest from reuse and rebuild. The file is deleted
+by the first scheduled blob
 collection after **both** have let go: the document's reference, released at the purge (the grace
-period after the delete), and the journal's, which lapses 30 days after the last run that listed
-the document settled and is cleaned at the next durable sync. The two clocks run side by side, not
-one after the other. For a document the source deleted, the last run that listed it came just
+period after the delete), and the journal's, which lapses once cleanup reaches the document's
+last journal record. Both retention periods run concurrently. For a document the source deleted,
+the last run that listed it came just
 before the deletion was noticed, so with the defaults the file goes about a grace period after
 the deletion, plus the wait for the next sync and the next sweep. A document deleted while the
 source still lists it is different: every run that lists it records a new reference to the same

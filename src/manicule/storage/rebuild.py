@@ -1039,7 +1039,9 @@ class SqliteRebuildStore(WorkspaceScoped):
             if generation.state is not RebuildState.PUBLISHED:
                 raise RebuildPublicationConflictError(RebuildRefusalCode.PUBLICATION_CONFLICT)
             await self._require_evidence_fence(session, generation, evidence_fence)
-            await self._settle_published_generation(session, generation, now=now)
+            await self._settle_published_generation(
+                session, generation, now=now, repair_legacy_handoff=True
+            )
             await session.flush()
             await self._require_final_evidence_fence(session, generation, evidence_fence)
             return _checkpoint(generation)
@@ -1743,7 +1745,9 @@ class SqliteRebuildStore(WorkspaceScoped):
             existing = await self._required_generation(session, generation_id)
             await self._require_evidence_fence(session, existing, evidence_fence)
             if existing.state is RebuildState.PUBLISHED:
-                await self._settle_published_generation(session, existing, now=now)
+                await self._settle_published_generation(
+                    session, existing, now=now, repair_legacy_handoff=True
+                )
                 await session.flush()
                 await self._require_final_evidence_fence(session, existing, evidence_fence)
                 return _checkpoint(existing)
@@ -1996,6 +2000,7 @@ class SqliteRebuildStore(WorkspaceScoped):
         generation: models.DerivedGeneration,
         *,
         now: datetime,
+        repair_legacy_handoff: bool = False,
     ) -> None:
         """Join the live-generation flip to its exact source-work settlement."""
         await self._verify_complete_header(session, generation)
@@ -2010,6 +2015,7 @@ class SqliteRebuildStore(WorkspaceScoped):
                     expected_item_count=snapshot.expected_item_count,
                     derived_generation_identity=generation.id,
                     now=now,
+                    repair_legacy_handoff=repair_legacy_handoff,
                 )
             except AcquisitionConflictError as exc:
                 raise RebuildPublicationConflictError(RebuildRefusalCode.SNAPSHOT_CHANGED) from exc

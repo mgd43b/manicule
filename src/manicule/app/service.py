@@ -4262,6 +4262,11 @@ class ApplicationService:
             data_dir=str(self.settings.data_dir),
         )
 
+    async def drain_acquisition_history(self) -> None:
+        """Internal serving-process maintenance of expired acquisition journal rows."""
+        ingestion = await self._backend.ingestion()
+        await ingestion.drain_acquisition_history()
+
     async def sweep_vectors(self) -> r.VectorSweepReport:
         """Run one bounded pass of the vector sweep.
 

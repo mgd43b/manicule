@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from manicule.app import served
 from manicule.app.served import (
     LEGACY_MIGRATION_FAILURE_RETRY_S,
     LEGACY_MIGRATION_RETRY_S,
@@ -299,6 +300,60 @@ async def test_a_failing_sweep_does_not_end_the_loop() -> None:
     assert scheduler.sweeps.failures == 1
     assert scheduler.sweeps.last_error_type == "OSError"
     assert scheduler.sweeps.vectors_removed == 3, "the pass after the failure still ran"
+
+
+async def test_vector_sweeps_continue_while_journal_cleanup_waits_and_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ingestion = service_with({})
+    ingestion.vector_sweep = SweepResult(vectors_removed=3, documents_purged=2, blobs_collected=1)
+    clock = Clock()
+    scheduler = Scheduler(service, Scheduler.configure(service), sleep=clock.sleep)
+    pruning = asyncio.Event()
+    fail = asyncio.Event()
+    reported = asyncio.Event()
+    retry = asyncio.Event()
+    canceled = asyncio.Event()
+
+    async def drain() -> None:
+        if not pruning.is_set():
+            pruning.set()
+            await fail.wait()
+            raise OSError("synthetic journal failure")
+        retry.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            canceled.set()
+
+    def announce(message: str) -> None:
+        if "scheduled acquisition history cleanup failed (OSError" in message:
+            reported.set()
+
+    ingestion.drain_acquisition_history = drain
+    monkeypatch.setattr(served, "announce", announce)
+    scheduler.start()
+    try:
+        async with asyncio.timeout(5):
+            await clock.arrived.wait()
+            assert scheduler.sweeps is not None
+            assert scheduler.sweeps.runs == 0
+            await clock.tick()
+            await pruning.wait()
+            assert scheduler.sweeps.runs == 1
+
+            fail.set()
+            await reported.wait()
+            await clock.tick()
+            await retry.wait()
+            assert scheduler.sweeps.runs == 2
+            assert scheduler.sweeps.failures == 0
+            assert scheduler.sweeps.vectors_removed == 6
+            assert scheduler.sweeps.documents_purged == 4
+            assert scheduler.sweeps.blobs_collected == 2
+    finally:
+        await scheduler.aclose()
+    assert canceled.is_set()
 
 
 async def test_configured_lifecycle_plans_run_as_a_real_aggregate_only_scheduler_job() -> None:

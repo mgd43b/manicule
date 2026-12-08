@@ -185,7 +185,7 @@ class SourceLifecycleMixin(WorkspaceScoped):
     async def prepare_reset_derived(self) -> ResetPreparation:
         """Retire all workspace derived visibility and fence every resumable generation."""
         from manicule.storage.acquisition import (  # noqa: PLC0415
-            rebuild_acquisition_blob_backlog,
+            release_workspace_acquisition_backlog,
         )
 
         async with self._sessions.begin() as session:
@@ -213,6 +213,7 @@ class SourceLifecycleMixin(WorkspaceScoped):
                 or 0
             )
             retired_at = utcnow()
+            await release_workspace_acquisition_backlog(session, self._workspace_id)
             acquisition_result = cast(
                 "CursorResult[object]",
                 await session.execute(
@@ -232,7 +233,6 @@ class SourceLifecycleMixin(WorkspaceScoped):
                     )
                 ),
             )
-            await rebuild_acquisition_blob_backlog(session)
             await session.execute(delete(models.Chunk).where(self._workspace_chunk()))
             await session.execute(
                 delete(models.CollectionDocument).where(

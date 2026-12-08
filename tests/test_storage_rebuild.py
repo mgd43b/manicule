@@ -248,8 +248,11 @@ class FailingSettlementPublicationStore(SqliteRebuildStore):
         generation: models.DerivedGeneration,
         *,
         now: datetime,
+        repair_legacy_handoff: bool = False,
     ) -> None:
-        await super()._settle_published_generation(session, generation, now=now)
+        await super()._settle_published_generation(
+            session, generation, now=now, repair_legacy_handoff=repair_legacy_handoff
+        )
         raise RuntimeError("synthetic settlement commit failure")
 
 
