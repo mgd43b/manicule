@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.33](https://github.com/mgd43b/manicule/compare/v0.2.32...v0.2.33) (2026-12-08)
+
+
+### Bug Fixes
+
+* bound SQLite acquisition housekeeping writes ([#600](https://github.com/mgd43b/manicule/issues/600)) ([0128964](https://github.com/mgd43b/manicule/commit/01289640cbf342d1d1a4187f4c6731ab43e3ddc4))
+* **deps:** bump astral-sh/uv ([#596](https://github.com/mgd43b/manicule/issues/596)) ([f39d756](https://github.com/mgd43b/manicule/commit/f39d7560bc1ed1aac561c2d96185a65992bbdf6a))
+* **deps:** bump filelock from 4.2.1 to 4.3.0 ([#595](https://github.com/mgd43b/manicule/issues/595)) ([18e7720](https://github.com/mgd43b/manicule/commit/18e7720f350bede4af2896bf6206904bb5a7c6b3))
+* **deps:** bump the index-affecting-extraction group across 1 directory with 3 updates ([#590](https://github.com/mgd43b/manicule/issues/590)) ([3ec7820](https://github.com/mgd43b/manicule/commit/3ec7820a81c0d8a81752f10cf269d5aeec305028))
+* **deps:** bump the runtime group with 5 updates ([#591](https://github.com/mgd43b/manicule/issues/591)) ([eade644](https://github.com/mgd43b/manicule/commit/eade6446b15bf2ce39c52cd19e5a90b56bda390f))
+* **deps:** bump the runtime group with 8 updates ([#599](https://github.com/mgd43b/manicule/issues/599)) ([9d11003](https://github.com/mgd43b/manicule/commit/9d110038053079fe39b5bf7efc438d2ac12a8348))
+* **deps:** bump tree-sitter-language-pack ([#597](https://github.com/mgd43b/manicule/issues/597)) ([74477fd](https://github.com/mgd43b/manicule/commit/74477fdeed82a5b5e70b24f28332bd693fbe8e73))
+* stop widening a dense search once its ranking falls under the floor ([#594](https://github.com/mgd43b/manicule/issues/594)) ([73a71f2](https://github.com/mgd43b/manicule/commit/73a71f22b1f2f5f8c0f14050d7888e83c4babf59))
+
 ## [0.2.32](https://github.com/mgd43b/manicule/compare/v0.2.31...v0.2.32) (2026-11-30)
 
 
