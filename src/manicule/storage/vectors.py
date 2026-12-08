@@ -572,16 +572,17 @@ class LanceVectorStore:
             SOURCE_SEQUENCE_COLUMN,
             SOURCE_CREATED_AT_COLUMN,
         ]
-        ordering = [
-            ColumnOrdering(column_name="document_id"),
-            ColumnOrdering(column_name="position"),
-            ColumnOrdering(column_name=CHUNK_ID_COLUMN),
-            ColumnOrdering(column_name=ID_COLUMN),
-        ]
         reader = (
             await table.query()
             .select(columns)
-            .order_by(ordering)
+            .order_by(
+                [
+                    ColumnOrdering(column_name="document_id"),
+                    ColumnOrdering(column_name="position"),
+                    ColumnOrdering(column_name=CHUNK_ID_COLUMN),
+                    ColumnOrdering(column_name=ID_COLUMN),
+                ]
+            )
             .to_batches(max_batch_length=page_size)
         )
         async for batch in reader:
