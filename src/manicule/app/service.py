@@ -3662,8 +3662,10 @@ class ApplicationService:
                 f"content that arrived after the check."
             )
             raise PolicyError(msg) from exc
-        except OSError:
-            await self._take_back(created, target.parent, directory_existed=directory_existed)
+        except (OSError, asyncio.CancelledError) as exc:
+            failure = exc.__cause__ if isinstance(exc, asyncio.CancelledError) else exc
+            if isinstance(failure, OSError) and not isinstance(failure, FileExistsError):
+                await self._take_back(created, target.parent, directory_existed=directory_existed)
             raise
 
         # **Everything after the write is inside this.** The file exists from here on, so the
@@ -3675,10 +3677,8 @@ class ApplicationService:
         # looked most likely to.
         indexed, member, detail, chunks = False, False, "", 0
         try:
-            # `_index_one` rather than `index_path`: this reads the run's error and then the
-            # stored document, and the placement counts `index_path` attaches for a person
-            # reading a report are two more statements over the whole corpus that nothing here
-            # looks at.
+            # Read back the published revision without the corpus-wide placement counts an
+            # explicit index command attaches to its report.
             with timed_write_stage("index_publication"):
                 ingestion = await self._backend.ingestion()
                 report = await ingestion.index_authored_path(target, name=authoring.source)
@@ -12388,6 +12388,10 @@ async def _finish_authored_file_mutation(work: Coroutine[Any, Any, None]) -> Non
                 if task.cancelled():
                     raise
                 cancellation = exc
+            except Exception as exc:
+                if cancellation is not None:
+                    raise cancellation from exc
+                raise
             else:
                 if cancellation is not None:
                     raise cancellation

@@ -13,7 +13,9 @@ The filesystem is real and the ingest is faked, for the reason ``test_document_c
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -298,6 +300,54 @@ async def test_a_write_that_fails_takes_back_what_it_made(
 
     assert written_under(root) == []
     assert collection_names(backend) == []
+
+
+@pytest.mark.parametrize("lost_slug", [False, True])
+async def test_a_file_failure_after_the_deadline_keeps_the_timeout_and_its_cause(
+    root: Path, monkeypatch: pytest.MonkeyPatch, lost_slug: bool
+) -> None:
+    service, backend = await directory_service(root)
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    armed: asyncio.Future[asyncio.Timeout] = loop.create_future()
+
+    def fail_write(target: Path, _content: str, *, replace: bool) -> None:
+        del replace
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        target.parent.mkdir()
+        if lost_slug:
+            target.write_text("# The winner\n", encoding="utf-8")
+            raise FileExistsError(17, "exists", str(target))
+        raise PermissionError(13, "read-only file system", str(target))
+
+    async def create() -> None:
+        async with asyncio.timeout(None) as deadline:
+            armed.set_result(deadline)
+            await service.document_create(collection="journal", slug="x", body=BODY)
+
+    monkeypatch.setattr("manicule.app.service._write_authored", fail_write)
+    task = asyncio.create_task(create())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        (await armed).reschedule(loop.time())
+        # Let the deadline callback run and deliver cancellation to the waiting task before
+        # the worker is allowed to fail.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(TimeoutError) as outcome:
+            await task
+        cancellation = outcome.value.__cause__
+        assert isinstance(cancellation, asyncio.CancelledError)
+        assert isinstance(cancellation.__cause__, FileExistsError if lost_slug else PermissionError)
+        assert task.cancelling() == 0
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert collection_names(backend) == (["journal"] if lost_slug else [])
+    assert written_under(root) == (["journal", "journal/x.md"] if lost_slug else [])
 
 
 async def test_a_collection_created_by_another_writer_first_is_used(
