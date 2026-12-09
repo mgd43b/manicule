@@ -123,7 +123,7 @@ def test_the_server_offers_exactly_forty_nine_tools(service: ApplicationService)
     server = build_server(service)
     offered = sorted(tool.name for tool in asyncio.run(server.list_tools()))
     assert offered == sorted(TOOL_NAMES)
-    assert len(offered) == 49
+    assert len(offered) == 51
 
 
 def test_no_tool_moves_documents_out_of_the_corpus_wholesale() -> None:

@@ -364,6 +364,8 @@ READ_ONLY_OPS: frozenset[str] = frozenset(
         "research",
         "search",
         # Reads of what is stored.
+        "authoring_admission",
+        "document_authoring_status",
         "document_list",
         "document_get",
         "document_resolve",

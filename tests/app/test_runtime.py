@@ -515,7 +515,7 @@ class _UnwrappedBackendRuntime:
         self.invalidated = False
 
     @asynccontextmanager
-    async def derived_mutation_guard(self) -> AsyncGenerator[None]:
+    async def derived_mutation_guard(self, _operation: str = "") -> AsyncGenerator[None]:
         yield
 
     async def documents(self) -> object:

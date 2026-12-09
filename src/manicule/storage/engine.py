@@ -24,6 +24,7 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from sqlalchemy.util import await_only, greenlet_spawn
 
 from manicule.core.errors import InsecureTargetError, StorageBusyError
+from manicule.core.write_timing import timed_write_stage
 from manicule.storage.ledger import (
     WriterLedger,
     WriterTotals,
@@ -122,11 +123,21 @@ async def writer_slot(engine: AsyncEngine, operation: str) -> AsyncGenerator[Non
     requested = time.perf_counter()
     acquired: float | None = None
     token = ledger.queue(operation, requested)
+    lock = writer_admission(engine)
+
+    def blocker() -> str | None:
+        active = ledger.current(time.perf_counter())
+        return (active[0] or None) if active is not None else None
+
     try:
-        async with writer_admission(engine):
+        with timed_write_stage("sqlite_writer_admission", blocker=blocker):
+            await lock.acquire()
+        try:
             acquired = time.perf_counter()
             ledger.acquired(token, operation, acquired)
             yield
+        finally:
+            lock.release()
     finally:
         ended = time.perf_counter()
         if acquired is None:

@@ -1,4 +1,4 @@
-"""The MCP server: forty-seven tools, each a few lines over the application service.
+"""The MCP server, with thin tool adapters over the application service.
 
 FastMCP derives every tool's schema from the function's type hints and its description from
 the docstring, so what an assistant sees is what the signature says. There is no protocol
@@ -218,6 +218,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "document_create",
     "document_remove",
     "document_move",
+    "document_authoring_status",
+    "authoring_admission",
     "document_list",
     "document_get",
     "document_resolve",
@@ -462,7 +464,7 @@ class _Registrar:
 
         :data:`NETWORK_AUTHORING` is the one way past that test, and it is a membership check
         against a named set rather than a flag on a registration. A tool that carried its own
-        "but I am allowed on a socket" argument would put the decision at forty-seven call sites;
+        "but I am allowed on a socket" argument would put the decision at every call site;
         here the whole of it is one frozenset a reader can hold in their head and a test can
         assert as a set operation.
         """
@@ -1030,6 +1032,8 @@ def build_surface(  # noqa: PLR0915 - flat registrations are the auditable autho
         This returns only once the document is published, so a search immediately afterwards
         finds it. If indexing fails the **file is kept** and the result says so with
         `ok: false` and the path — the content is not lost and a later sync will index it.
+        If the connection times out, check `document_authoring_status` with the same slug and
+        body before retrying.
 
         Args:
             collection: Which collection to author into, named as `collection_list` reports it.
@@ -1066,6 +1070,7 @@ def build_surface(  # noqa: PLR0915 - flat registrations are the auditable autho
         The file is deleted from the corpus on disk and the index entry goes to the trash, so a
         later sync does not bring it back. `document_delete` is different: it takes any
         document's id and removes only the index entry.
+        After a timeout, `document_authoring_status` checks both halves of the removal.
 
         Args:
             collection: The authoring collection the document is in.
@@ -1212,6 +1217,41 @@ def build_surface(  # noqa: PLR0915 - flat registrations are the auditable autho
                 has to be restored first.
         """
         return await dispatch("document_reindex", lambda: service.document_reindex(document_id))
+
+    @register.tool(READS)
+    async def document_authoring_status(
+        collection: str, slug: str, expected_body: str | None = None
+    ) -> dict[str, Any]:
+        """Check a timed-out authoring operation by collection and slug.
+
+        Checks the file and the index without joining the write queue. If `in_progress` is
+        true, check again before retrying. Supply the original create body to distinguish this
+        revision from a file that was already there. For removal, check whether the file and
+        the live index entry are both gone.
+
+        Args:
+            collection: Name of the configured authoring collection.
+            slug: The same slug supplied to the write.
+            expected_body: The original create or overwrite body to compare with the file.
+        """
+
+        async def inspect() -> Payload:
+            await require_network_member(service)
+            return await service.document_authoring_status(
+                collection=collection, slug=slug, expected_body=expected_body
+            )
+
+        return await dispatch("document_authoring_status", inspect)
+
+    @register.tool(READS)
+    async def authoring_admission() -> dict[str, Any]:
+        """Report aggregate write stage timings and blocker categories in this process."""
+
+        async def inspect() -> Payload:
+            await require_network_member(service)
+            return service.authoring_admission()
+
+        return await dispatch("authoring_admission", inspect)
 
     # --- state ----------------------------------------------------------------------------
 
@@ -1540,6 +1580,8 @@ def build_surface(  # noqa: PLR0915 - flat registrations are the auditable autho
             document_create,
             document_remove,
             document_move,
+            document_authoring_status,
+            authoring_admission,
             document_list,
             document_get,
             document_resolve,

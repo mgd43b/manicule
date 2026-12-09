@@ -27,6 +27,7 @@ from manicule.generation.answering import SupportsAnswer as Answering
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
 
@@ -276,6 +277,14 @@ class SpansWorkspaces(Protocol):
 class Ingesting(Protocol):
     """The ingest operations a surface can start."""
 
+    def authoring_lease(self, source: str) -> AbstractAsyncContextManager[None]:
+        """Prevent a same-source sync from publishing during authored removal."""
+        ...
+
+    async def index_authored_path(self, path: Path, *, name: str, force: bool = False) -> RunReport:
+        """Publish one authored file under its source lease, with configured provenance."""
+        ...
+
     async def index_path(
         self,
         path: Path,
@@ -429,7 +438,9 @@ class Ingesting(Protocol):
         """Prune expired acquisition history, releasing the SQLite writer between pages."""
         ...
 
-    async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
+    async def sweep_vectors(
+        self, *, batch: int, soft_delete_grace_s: float, opportunistic: bool = False
+    ) -> SweepResult:
         """Remove the vectors SQLite has already forgotten, and purge expired soft deletes.
 
         On this port beside the other two sweeps rather than on :class:`Maintenance`, because

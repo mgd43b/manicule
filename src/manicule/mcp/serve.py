@@ -135,8 +135,7 @@ def address_for(
 
     ``tools`` counts what *this* transport offers rather than what the module registers, so the
     line an operator reads at startup says how many tools the thing they just started actually
-    has. Reporting forty-seven for a socket that carries twenty-seven would be the banner
-    disagreeing with ``tools/list`` on the one number somebody would check.
+    has. The count agrees with ``tools/list`` on that transport.
 
     Raises:
         PolicyError: The requested address is not loopback and something required to widen it

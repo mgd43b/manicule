@@ -294,6 +294,7 @@ class FilesystemConnector:
         exclude: Sequence[str] = (),
         profiles: Sequence[EnrichedProfile] = (DEFAULT_PROFILE,),
         configured: bool = False,
+        snapshot_root: Path | None = None,
     ) -> None:
         """Point the connector at a root.
 
@@ -319,9 +320,12 @@ class FilesystemConnector:
                 because it decides whether :attr:`sidecar_command` may tell an operator to run
                 ``--source <name>``, and a name no configuration holds would be an instruction
                 that fails the moment it is followed.
+            snapshot_root: Root used for snapshot provenance and location-sensitive tokens.
+                A one-file authoring pass uses the configured source's root.
         """
         self.name = name
         self._root = root.expanduser().resolve()
+        self._snapshot_root = snapshot_root if snapshot_root is not None else self._root
         self._include_hidden = include_hidden
         self._max_bytes = max_bytes
         self._exclude = tuple(exclude)
@@ -345,6 +349,19 @@ class FilesystemConnector:
     @property
     def root(self) -> Path:
         return self._root
+
+    def for_file(self, path: Path) -> FilesystemConnector:
+        """Enumerate one authored file with the parent source's snapshot provenance."""
+        if not self.contains(path):
+            raise ValueError("authored file is outside the configured filesystem source")
+        return FilesystemConnector(
+            path,
+            name=self.name,
+            max_bytes=self._max_bytes,
+            profiles=self._profiles,
+            configured=self._configured,
+            snapshot_root=self._root,
+        )
 
     @property
     def max_bytes(self) -> int | None:
@@ -474,7 +491,7 @@ class FilesystemConnector:
             token = version_token(
                 path,
                 adapter=self._adapter_for(path),
-                location="" if identity == str(path) else _relative(path, root=self._root),
+                location="" if identity == str(path) else _relative(path, root=self._snapshot_root),
             )
             size = path.stat().st_size if token else None
             if self._max_bytes is not None and size is not None and size > self._max_bytes:
@@ -528,7 +545,7 @@ class FilesystemConnector:
         # without reading a file. `contains` above has already refused anything outside the
         # tree, so the path handed to the reader is one this connector was willing to open.
         provenance = await asyncio.to_thread(
-            sidecar.provenance_for, path, root=self._root, checksum=content_hash(content)
+            sidecar.provenance_for, path, root=self._snapshot_root, checksum=content_hash(content)
         )
         metadata = sidecar.with_provenance({}, provenance)
         conflict = ref.metadata.get(DUPLICATE_IDENTITY)
@@ -538,7 +555,9 @@ class FilesystemConnector:
         fetched_token = version_token(
             path,
             adapter=self._adapter_for(path),
-            location="" if ref.source_id == str(path) else _relative(path, root=self._root),
+            location=""
+            if ref.source_id == str(path)
+            else _relative(path, root=self._snapshot_root),
         )
         if fetched_token is not None:
             metadata["version_token"] = fetched_token

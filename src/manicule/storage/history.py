@@ -30,6 +30,7 @@ from manicule.core.organization import (
     TrashEntry,
 )
 from manicule.storage import models
+from manicule.storage.engine import admitted_writer
 from manicule.storage.rows import to_chunk, to_document
 from manicule.storage.scoped import WorkspaceScoped
 from manicule.storage.types import utcnow
@@ -319,6 +320,7 @@ def _restore_cost(row: models.Document) -> str:
 class TrashMixin(WorkspaceScoped):
     """:class:`~manicule.core.protocols.TrashStore` over SQLite."""
 
+    @admitted_writer
     async def soft_delete_document(self, document_id: str) -> None:
         """Move a document to the trash without touching the derived stores.
 

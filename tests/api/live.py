@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from mcp.shared._httpx_utils import McpHttpClientFactory
 
     from manicule.api.serve import Server
+    from manicule.app.ports import Backend
     from tests.app.fakes import FakeBackend
 
 
@@ -140,7 +141,9 @@ class Live:
 
 
 @contextlib.asynccontextmanager
-async def serving(backend: FakeBackend, *, web: bool = True) -> AsyncGenerator[Live]:
+async def serving(
+    backend: Backend, *, web: bool = True, allow_unauthenticated: bool = False
+) -> AsyncGenerator[Live]:
     """Run the production application over ``backend`` until the block ends.
 
     Port 0, so the kernel picks one nobody else is using. A fixed port in a suite is a suite that
@@ -151,7 +154,8 @@ async def serving(backend: FakeBackend, *, web: bool = True) -> AsyncGenerator[L
 
     from manicule.api.serve import Server  # noqa: PLC0415 - pulls in uvicorn
 
-    app = build_app(ApplicationService(backend), web=web)
+    service = ApplicationService(backend, serving_unauthenticated=allow_unauthenticated)
+    app = build_app(service, web=web, allow_unauthenticated=allow_unauthenticated)
     server = Server(Config(app, host="127.0.0.1", port=0, log_level="warning", access_log=False))
     running = asyncio.create_task(server.serve(), name="live-server")
     try:

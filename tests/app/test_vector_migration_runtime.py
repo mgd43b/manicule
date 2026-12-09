@@ -94,7 +94,7 @@ class _MigrationRuntime:
         return self._directory
 
     @asynccontextmanager
-    async def derived_mutation_guard(self) -> AsyncGenerator[None]:
+    async def derived_mutation_guard(self, _operation: str = "") -> AsyncGenerator[None]:
         self.guard_depth += 1
         try:
             yield

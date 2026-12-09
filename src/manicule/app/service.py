@@ -113,8 +113,10 @@ from manicule.core.errors import (
 )
 from manicule.core.fingerprints import identity_differences
 from manicule.core.glossary import GlossaryEntry, QueryExpansion
+from manicule.core.ids import content_hash, file_content_hash
 from manicule.core.ids import document_id as document_id_of
 from manicule.core.organization import CollectionRule, directory_prefix
+from manicule.core.provenance import Provenance
 from manicule.core.readers import ReaderGroup, admits
 from manicule.core.rebuild import (
     RebuildLeaseConflictError,
@@ -137,6 +139,7 @@ from manicule.core.retrieval import (
 )
 from manicule.core.source_lifecycle import LifecycleOutcome, LifecyclePlan
 from manicule.core.version import CORE_VERSION
+from manicule.core.write_timing import WriteTimings, timed_write_stage
 from manicule.ingest.knowledge import check as check_knowledge
 from manicule.ingest.reconcile import standing
 from manicule.ingest.reindex import DEFAULT_SWEEP_BATCH
@@ -151,9 +154,11 @@ from manicule.storage.history import RESTORED_AFTER_PURGE_DETAIL
 
 if TYPE_CHECKING:
     from collections.abc import (
+        AsyncGenerator,
         AsyncIterator,
         Callable,
         Coroutine,
+        Generator,
         Iterable,
         Mapping,
         Sequence,
@@ -974,6 +979,10 @@ class ApplicationService:
         the exclusive create in :func:`_write_authored`, which is what makes the default refusal
         atomic rather than merely checked.
         """
+        self._authoring_holder: str | None = None
+        self._authoring_active: Counter[tuple[str, str]] = Counter()
+        self._authoring_observers: dict[tuple[str, str], set[asyncio.Event]] = {}
+        self._authoring_timings = WriteTimings()
 
         self.rate_limiter = RateLimiter(backend.settings.security.rate_limit)
         """The caller and failed-auth token buckets. One instance for this service's whole
@@ -3375,26 +3384,146 @@ class ApplicationService:
         started = time.monotonic()
         authoring = self._authorable(collection)
         _require_segment(slug, "slug")
-        content = _authored_markdown(
-            body, slug=slug, local_evidence=frozenset(authoring.local_evidence)
-        )
-        await self._require_readable_source(authoring.source)
-        # Resolved here for a configured list, where a missing collection is a configuration
-        # fault to refuse before taking the lock. Under directory mode it is resolved inside the
-        # lock instead, because there the answer may be "create it", and two writers deciding
-        # that at once must not both act on it.
-        found = await self._listed_collection(authoring, collection)
+        with self._track_authoring("document_create", (collection, slug)):
+            content = _authored_markdown(
+                body, slug=slug, local_evidence=frozenset(authoring.local_evidence)
+            )
+            await self._require_readable_source(authoring.source)
+            found = await self._listed_collection(authoring, collection)
+            async with self._authoring_lock("document_create"):
+                return await self._author(
+                    authoring,
+                    collection=collection,
+                    slug=slug,
+                    content=content,
+                    found=found,
+                    overwrite=overwrite,
+                    started=started,
+                )
 
-        async with self._authoring:
-            return await self._author(
+    @contextlib.contextmanager
+    def _track_authoring(self, operation: str, *targets: tuple[str, str]) -> Generator[None]:
+        self._authoring_active.update(targets)
+        for target in targets:
+            self._mark_authoring_changed(target)
+        try:
+            with self._authoring_timings.operation(operation):
+                yield
+        finally:
+            for target in targets:
+                self._mark_authoring_changed(target)
+                self._authoring_active[target] -= 1
+                if not self._authoring_active[target]:
+                    del self._authoring_active[target]
+
+    @contextlib.asynccontextmanager
+    async def _authoring_lock(self, operation: str) -> AsyncGenerator[None]:
+        with timed_write_stage("authoring_mutex", blocker=lambda: self._authoring_holder):
+            await self._authoring.acquire()
+        self._authoring_holder = operation
+        try:
+            yield
+        finally:
+            self._authoring_holder = None
+            self._authoring.release()
+
+    def authoring_admission(self) -> r.AuthoringAdmission:
+        """Read this process's timings without acquiring any admission slot."""
+        return r.AuthoringAdmission(timings=self._authoring_timings.snapshot())
+
+    def _mark_authoring_changed(self, target: tuple[str, str]) -> None:
+        for observer in self._authoring_observers.get(target, ()):
+            observer.set()
+
+    @contextlib.contextmanager
+    def _observe_authoring(self, target: tuple[str, str]) -> Generator[asyncio.Event]:
+        """Mark a probe if this slug's file/index pair may move while it reads."""
+        observer = asyncio.Event()
+        observers = self._authoring_observers.setdefault(target, set())
+        observers.add(observer)
+        if self._authoring_active[target]:
+            observer.set()
+        try:
+            yield observer
+        finally:
+            observers.remove(observer)
+            if not observers:
+                del self._authoring_observers[target]
+
+    async def document_authoring_status(
+        self, *, collection: str, slug: str, expected_body: str | None = None
+    ) -> r.DocumentAuthoringStatus:
+        """Check an authorable slug after a lost response, without waiting for its write."""
+        authoring = self._authorable(collection)
+        _require_segment(slug, "slug")
+        with self._observe_authoring((collection, slug)) as changed:
+            return await self._inspect_authoring(
                 authoring,
                 collection=collection,
                 slug=slug,
-                content=content,
-                found=found,
-                overwrite=overwrite,
-                started=started,
+                expected_body=expected_body,
+                changed=changed,
             )
+
+    async def _inspect_authoring(
+        self,
+        authoring: AuthoringSettings,
+        *,
+        collection: str,
+        slug: str,
+        expected_body: str | None,
+        changed: asyncio.Event,
+    ) -> r.DocumentAuthoringStatus:
+        await self._require_readable_source(authoring.source)
+        connector = await self._filesystem_source(authoring.source, require_profiles=False)
+        target = await self._existing_authored_target(connector, authoring, collection, slug)
+        documents = await self._backend.documents()
+        organization = await self._backend.organization()
+        found = await organization.find_collection(collection)
+        digest, declared = await asyncio.to_thread(_authored_file_state, target)
+        indexed_current_file = index_present = index_path_unverified = member = False
+        for source_id in dict.fromkeys((str(target), declared) if declared else (str(target),)):
+            identifier = document_id_of(self.workspace, authoring.source, source_id)
+            stored = await documents.get_document(identifier)
+            if stored is None:
+                continue
+            require_owns(self.workspace, stored)
+            matches_path = _matches_authored_path(stored, target, connector.root)
+            if matches_path is False:
+                continue
+            stored = await self._visible(stored)
+            if stored is None:
+                digest = None
+                indexed_current_file = index_present = index_path_unverified = member = False
+                break
+            if matches_path is None:
+                index_path_unverified = True
+                continue
+            index_present = True
+            indexed_current_file |= (
+                digest is not None
+                and stored.status is DocumentStatus.INDEXED
+                and stored.content_hash == digest
+            )
+            if found is not None:
+                member |= any(
+                    group.id == found.id for group in await organization.collections_for(identifier)
+                )
+        matches = None
+        if expected_body is not None:
+            content = _authored_markdown(
+                expected_body, slug=slug, local_evidence=frozenset(authoring.local_evidence)
+            )
+            matches = digest == content_hash(content)
+        return r.DocumentAuthoringStatus(
+            in_progress=changed.is_set(),
+            file_present=digest is not None,
+            matches_expected_body=matches,
+            index_present=index_present,
+            index_path_unverified=index_path_unverified,
+            indexed_current_file=indexed_current_file,
+            member=member,
+        )
 
     def _authorable(self, collection: str) -> AuthoringSettings:
         """The authoring settings, once ``collection`` is one authoring may touch.
@@ -3479,9 +3608,8 @@ class ApplicationService:
         Split out so the lock wraps the check-write-index sequence and nothing else: the
         validation above it refuses bad arguments without waiting behind somebody else's embed.
         What the index step waits for inside the lock is the runtime's business, not this
-        method's: it publishes under the authoring source's lease, so it queues behind
-        maintenance and behind another run of that same source, and not behind an unrelated
-        source's sync (``docs/memory-authoring.md`` §4.4).
+        method's: it publishes under the authoring source's lease and queues behind that
+        source's other runs and required exclusive work (``docs/memory-authoring.md`` §4.4).
 
         ``found`` is ``None`` only under ``collections_from_directories``, where the collection
         is resolved here — and created here when it does not exist, **after** every check that
@@ -3518,7 +3646,9 @@ class ApplicationService:
         if found is None:
             found, created = await self._create_directory_collection(connector, collection)
         try:
-            await asyncio.to_thread(_write_authored, target, content, replace=overwrite)
+            await _finish_authored_file_mutation(
+                asyncio.to_thread(_write_authored, target, content, replace=overwrite)
+            )
         except FileExistsError as exc:
             # Nothing is taken back here: the file that won the race is a document in this
             # directory, so the collection this call made for it is the one it belongs in.
@@ -3549,15 +3679,37 @@ class ApplicationService:
             # stored document, and the placement counts `index_path` attaches for a person
             # reading a report are two more statements over the whole corpus that nothing here
             # looks at.
-            report = await self._index_one(target, source=authoring.source)
-            documents = await self._backend.documents()
-            stored = await documents.get_document(identifier)
-            indexed = stored is not None and stored.status is DocumentStatus.INDEXED
-            detail = "" if indexed else _not_indexed(report.error, stored)
-            if indexed:
-                chunks = len(await documents.document_chunks(identifier))
-                await self.collection_add(found.id, [identifier])
-                member = True
+            with timed_write_stage("index_publication"):
+                ingestion = await self._backend.ingestion()
+                report = await ingestion.index_authored_path(target, name=authoring.source)
+                documents = await self._backend.documents()
+                digest = content_hash(content)
+                stored = await self._authored_index_entry(
+                    documents,
+                    target,
+                    connector.root,
+                    authoring.source,
+                    identifier=identifier,
+                    digest=digest,
+                )
+                indexed = (
+                    stored is not None
+                    and stored.status is DocumentStatus.INDEXED
+                    and stored.content_hash == digest
+                )
+                if not indexed:
+                    stale = stored is not None and stored.status is DocumentStatus.INDEXED
+                    detail = (
+                        "the index still has an earlier revision of this file"
+                        if stale and not report.error
+                        else _not_indexed(report.error, stored)
+                    )
+                if indexed and stored is not None:
+                    require_owns(self.workspace, stored)
+                    identifier = stored.id
+                    chunks = len(await documents.document_chunks(identifier))
+                    await self.collection_add(found.id, [identifier])
+                    member = True
         except (ManiculeError, ValueError, OSError, SQLAlchemyError) as exc:
             # The same three types `run_op` treats as outcomes rather than defects, plus the one
             # the store raises. A defect still propagates: this is not a bare `except`, and a bug
@@ -3579,6 +3731,28 @@ class ApplicationService:
             detail=detail,
             elapsed_ms=_millis(started),
         )
+
+    async def _authored_index_entry(
+        self,
+        documents: DocumentSurface,
+        target: Path,
+        root: Path,
+        source: str,
+        *,
+        identifier: str,
+        digest: str,
+    ) -> Document | None:
+        stored = await documents.get_document(identifier)
+        if stored is not None and stored.content_hash == digest:
+            return stored
+        declared = await asyncio.to_thread(_declared_identity, target)
+        if declared:
+            alternate = await documents.get_document(
+                document_id_of(self.workspace, source, declared)
+            )
+            if alternate is not None and _matches_authored_path(alternate, target, root):
+                return alternate
+        return stored
 
     async def _directory_collection(
         self, connector: FilesystemConnector, name: str, *, directory_existed: bool
@@ -3722,15 +3896,30 @@ class ApplicationService:
         """
         authoring = self._authorable(collection)
         _require_segment(slug, "slug")
-        await self._require_readable_source(authoring.source)
-        async with self._authoring:
-            return await self._unauthor(authoring, collection=collection, slug=slug)
+        with self._track_authoring("document_remove", (collection, slug)):
+            await self._require_readable_source(authoring.source)
+            async with self._authoring_lock("document_remove"):
+                return await self._unauthor(authoring, collection=collection, slug=slug)
 
     async def _unauthor(
         self, authoring: AuthoringSettings, *, collection: str, slug: str
     ) -> r.DocumentRemoved:
         """The part of :meth:`document_remove` that runs under the authoring lock."""
         connector = await self._filesystem_source(authoring.source, require_profiles=False)
+        ingestion = await self._backend.ingestion()
+        async with ingestion.authoring_lease(authoring.source):
+            return await self._unauthor_leased(
+                connector, authoring, collection=collection, slug=slug
+            )
+
+    async def _unauthor_leased(
+        self,
+        connector: FilesystemConnector,
+        authoring: AuthoringSettings,
+        *,
+        collection: str,
+        slug: str,
+    ) -> r.DocumentRemoved:
         target = await self._existing_authored_target(connector, authoring, collection, slug)
         identifier = document_id_of(self.workspace, authoring.source, str(target))
         store = await self._backend.documents()
@@ -3743,11 +3932,21 @@ class ApplicationService:
         if declared:
             candidates.append(document_id_of(self.workspace, authoring.source, declared))
         live: list[str] = []
-        for candidate in candidates:
+        unverified = False
+        for candidate in dict.fromkeys(candidates):
             stored = await self._visible(await store.get_document(candidate))
-            if stored is not None:
-                require_owns(self.workspace, stored)
+            if stored is None:
+                continue
+            require_owns(self.workspace, stored)
+            matches_path = _matches_authored_path(stored, target, connector.root)
+            if matches_path:
                 live.append(stored.id)
+            unverified |= matches_path is None
+        if unverified and not live:
+            raise PolicyError(
+                "the index cannot verify this slug's local snapshot path. "
+                "Sync the configured filesystem source before retrying the removal."
+            )
         on_disk = await asyncio.to_thread(target.is_file)
         if not live and not on_disk:
             msg = (
@@ -3756,9 +3955,13 @@ class ApplicationService:
             )
             raise UnknownEntityError(msg)
         if on_disk:
-            await asyncio.to_thread(target.unlink)
-        for document in live:
-            await store.soft_delete_document(document)
+            try:
+                await _finish_authored_file_mutation(asyncio.to_thread(target.unlink))
+            except FileNotFoundError:
+                on_disk = False
+        with timed_write_stage("index_publication"):
+            for document in live:
+                await store.soft_delete_document(document)
         return r.DocumentRemoved(
             document_id=live[0] if live else identifier,
             path=str(target),
@@ -3833,53 +4036,53 @@ class ApplicationService:
                 f"move it"
             )
             raise ValueError(msg)
-        await self._require_readable_source(authoring.source)
-        found = await self._listed_collection(authoring, to_collection)
-        async with self._authoring:
-            connector = await self._filesystem_source(authoring.source, require_profiles=False)
-            origin = await self._existing_authored_target(
-                connector, authoring, from_collection, slug
-            )
-            try:
-                # `newline=""` so line endings arrive as they are on disk; `_write_authored`
-                # translates none on the way out, so a CRLF file stays one.
-                content = await asyncio.to_thread(origin.read_text, encoding="utf-8", newline="")
-            except FileNotFoundError as exc:
-                msg = (
-                    f"no authored document {slug!r} in collection {from_collection!r}: {origin} "
-                    f"does not exist"
+        with self._track_authoring("document_move", (from_collection, slug), (to_collection, slug)):
+            await self._require_readable_source(authoring.source)
+            found = await self._listed_collection(authoring, to_collection)
+            async with self._authoring_lock("document_move"):
+                connector = await self._filesystem_source(authoring.source, require_profiles=False)
+                origin = await self._existing_authored_target(
+                    connector, authoring, from_collection, slug
                 )
-                raise UnknownEntityError(msg) from exc
-            moved = await self._author(
-                authoring,
-                collection=to_collection,
-                slug=slug,
-                content=content,
-                found=found,
-                overwrite=False,
-                started=started,
-            )
-            try:
-                removed = await self._unauthor(authoring, collection=from_collection, slug=slug)
-            except (ManiculeError, OSError, SQLAlchemyError) as exc:
-                # The destination is written and is the record now, so the caller is told where
-                # it is — and that the original is still there — rather than handed an error
-                # with no payload and a corpus holding the fact twice.
-                return r.DocumentMoved(
-                    moved=moved,
-                    removed=None,
-                    detail=f"{moved.path} was written and {origin} could not be removed "
-                    f"({type(exc).__name__}: {exc}). Both hold the document now; remove the "
-                    f"original with document_remove({from_collection!r}, {slug!r}).",
+                try:
+                    # `newline=""` so line endings arrive as they are on disk; `_write_authored`
+                    # translates none on the way out, so a CRLF file stays one.
+                    content = await asyncio.to_thread(
+                        origin.read_text, encoding="utf-8", newline=""
+                    )
+                except FileNotFoundError as exc:
+                    msg = (
+                        f"no authored document {slug!r} in collection {from_collection!r}: "
+                        f"{origin} does not exist"
+                    )
+                    raise UnknownEntityError(msg) from exc
+                moved = await self._author(
+                    authoring,
+                    collection=to_collection,
+                    slug=slug,
+                    content=content,
+                    found=found,
+                    overwrite=False,
+                    started=started,
                 )
-            # Inside the authoring lock, though the forced re-index waits for every running
-            # sync: outside it, a `document_remove` of the destination could land between the
-            # forced pass reading the file and publishing it, leaving a searchable entry for a
-            # file that is gone. A move is rare and the repair is best effort, so a create that
-            # arrives behind one waits; the barrier does not change that.
-            if moved.indexed:
-                await self._reclaim(Path(moved.path), authoring.source)
-        return r.DocumentMoved(moved=moved, removed=removed)
+                try:
+                    removed = await self._unauthor(authoring, collection=from_collection, slug=slug)
+                except (ManiculeError, OSError, SQLAlchemyError) as exc:
+                    # The destination is written and is the record now, so the caller is told where
+                    # it is — and that the original is still there — rather than handed an error
+                    # with no payload and a corpus holding the fact twice.
+                    return r.DocumentMoved(
+                        moved=moved,
+                        removed=None,
+                        detail=f"{moved.path} was written and {origin} could not be removed "
+                        f"({type(exc).__name__}: {exc}). Both hold the document now; remove the "
+                        f"original with document_remove({from_collection!r}, {slug!r}).",
+                    )
+                # Keep the same-slug mutex until the forced publication has finished.
+                if moved.indexed:
+                    with timed_write_stage("index_publication"):
+                        await self._reclaim(Path(moved.path), authoring.source)
+            return r.DocumentMoved(moved=moved, removed=removed)
 
     async def _reclaim(self, path: Path, source: str) -> None:
         """Re-run ingest over a moved document once its original is retired.
@@ -3891,7 +4094,9 @@ class ApplicationService:
         Best effort: the move is complete without it, so a failure is logged, not raised.
         """
         try:
-            await self._index_one(path, source=source, force=True)
+            await (await self._backend.ingestion()).index_authored_path(
+                path, name=source, force=True
+            )
         except (ManiculeError, ValueError, OSError, SQLAlchemyError) as exc:
             _log.warning("could not re-index %s after moving it: %s", path, exc)
 
@@ -4267,7 +4472,7 @@ class ApplicationService:
         ingestion = await self._backend.ingestion()
         await ingestion.drain_acquisition_history()
 
-    async def sweep_vectors(self) -> r.VectorSweepReport:
+    async def sweep_vectors(self, *, opportunistic: bool = False) -> r.VectorSweepReport:
         """Run one bounded pass of the vector sweep.
 
         A chunk deleted from SQLite leaves its vector behind: LanceDB has no soft delete, and
@@ -4289,6 +4494,7 @@ class ApplicationService:
         swept = await ingestion.sweep_vectors(
             batch=self.settings.ingest.sweep_batch,
             soft_delete_grace_s=self.settings.ingest.soft_delete_grace_s,
+            opportunistic=opportunistic,
         )
         return r.VectorSweepReport(
             vectors_removed=swept.vectors_removed,
@@ -12143,9 +12349,49 @@ def _authored_path(connector: FilesystemConnector, *, collection: str, slug: str
 
 def _declared_identity(target: Path) -> str:
     """The identity ``target``'s sidecar manifest declares, or ``""``. Blocking."""
-    from manicule.connectors import sidecar  # noqa: PLC0415 - only removal needs it
+    from manicule.connectors import sidecar  # noqa: PLC0415 - authoring reads optional sidecars
 
-    return sidecar.declared_identity(target) if target.is_file() else ""
+    return sidecar.declared_identity(target)
+
+
+def _authored_file_state(target: Path) -> tuple[str | None, str]:
+    declared = _declared_identity(target)
+    if not target.is_file():
+        return None, declared
+    try:
+        with target.open("rb") as file:
+            return file_content_hash(file), declared
+    except FileNotFoundError:
+        return None, declared
+
+
+def _matches_authored_path(document: Document, target: Path, root: Path) -> bool | None:
+    """Tie a canonical sidecar identity to the file the connector actually read."""
+    if document.source_id == str(target) or document.uri == target.as_uri():
+        return True
+    provenance = Provenance.from_metadata(document.metadata)
+    snapshot = provenance.snapshot if provenance is not None else None
+    if snapshot is not None and snapshot.path not in {"", "."}:
+        return snapshot.path == target.relative_to(root).as_posix()
+    return False if document.uri.startswith("file:") else None
+
+
+async def _finish_authored_file_mutation(work: Coroutine[Any, Any, None]) -> None:
+    """Keep the authoring mutex until a started filesystem mutation reaches its boundary."""
+    with timed_write_stage("file_write"):
+        task = asyncio.create_task(work)
+        cancellation: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise
+                cancellation = exc
+            else:
+                if cancellation is not None:
+                    raise cancellation
+                return
 
 
 def _write_authored(target: Path, content: str, *, replace: bool) -> None:

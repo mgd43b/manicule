@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from manicule.core.errors import NameInUseError, UnknownEntityError
 from manicule.core.organization import Collection, CollectionRule, Tag
 from manicule.storage import models
+from manicule.storage.engine import admitted_writer
 from manicule.storage.rows import to_document
 from manicule.storage.scoped import WorkspaceScoped
 
@@ -138,6 +139,7 @@ def rule_clause(rule: CollectionRule) -> ColumnElement[bool]:
 class CollectionsMixin(WorkspaceScoped):
     """:class:`~manicule.core.protocols.CollectionStore` over SQLite."""
 
+    @admitted_writer
     async def create_collection(
         self, name: str, *, description: str | None = None, rule: CollectionRule | None = None
     ) -> Collection:
@@ -233,6 +235,7 @@ class CollectionsMixin(WorkspaceScoped):
                 )
             )
 
+    @admitted_writer
     async def add_to_collection(self, collection_id: str, document_ids: Sequence[str]) -> int:
         async with self._sessions.begin() as session:
             await self._require_collection(session, collection_id)

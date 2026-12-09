@@ -399,7 +399,10 @@ async def test_the_authoring_source_is_read_when_a_lease_is_taken() -> None:
     assert barrier.slot_of("authored") != barrier.slot_of("mail")
 
 
-async def test_a_publication_still_running_after_its_lease_exits_keeps_maintenance_out() -> None:
+@pytest.mark.parametrize("exclusive", [False, True])
+async def test_a_publication_still_running_after_its_lease_exits_keeps_maintenance_out(
+    exclusive: bool,
+) -> None:
     """A worker that outlives the run's block must not let maintenance start under it."""
     barrier = _barrier()
     inside, leave = asyncio.Event(), asyncio.Event()
@@ -409,7 +412,7 @@ async def test_a_publication_still_running_after_its_lease_exits_keeps_maintenan
             inside.set()
             await leave.wait()
 
-    async with barrier.source("mail"):
+    async with barrier.exclusive() if exclusive else barrier.source("mail"):
         task = asyncio.create_task(straggler())
         await inside.wait()
     maintenance = _hold(barrier, "exclusive")
@@ -425,3 +428,69 @@ async def test_a_publication_still_running_after_its_lease_exits_keeps_maintenan
     await _settle()
     assert _entered(follower), "the slot is free again, and was freed exactly once"
     await _release(follower)
+
+
+async def test_a_publication_releases_the_slot_it_took_after_reconfiguration() -> None:
+    authoring: list[str | None] = [None]
+    barrier = DerivedBarrier(authoring_source=lambda: authoring[0])
+    entered, leave = asyncio.Event(), asyncio.Event()
+
+    async def publish() -> None:
+        async with barrier.publication("mail"):
+            entered.set()
+            await leave.wait()
+
+    async with barrier.source("mail"):
+        publication = asyncio.create_task(publish())
+        await entered.wait()
+    authoring[0] = "mail"
+    follower = _hold(barrier, "source", "mail")
+    try:
+        await _settle()
+        assert not _entered(follower), "a live publication follows its source across slot changes"
+    finally:
+        leave.set()
+        await publication
+    await _settle()
+    assert _entered(follower)
+    await _release(follower)
+    async with asyncio.timeout(5), barrier.source("another-source"):
+        pass
+
+
+async def test_opportunistic_maintenance_gets_the_next_background_turn() -> None:
+    barrier = _barrier()
+    waiting, entered, leave = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sweep() -> None:
+        waiting.set()
+        async with barrier.exclusive("vector_sweep", opportunistic=True):
+            entered.set()
+            await leave.wait()
+
+    other = _hold(barrier, "source", "mail")
+    sweep_task = asyncio.create_task(sweep())
+    await waiting.wait()
+    writer = _hold(barrier, "source", "authored")
+    next_sync = _hold(barrier, "source", "wiki")
+    next_write = _hold(barrier, "source", "authored")
+    try:
+        await _settle()
+        assert _entered(writer)
+        assert not barrier.maintenance_pending
+        await _release(other)
+        await _settle()
+        assert barrier.maintenance_pending
+        assert not _entered(next_sync)
+        assert not entered.is_set()
+
+        await _release(writer)
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not _entered(next_write)
+    finally:
+        leave.set()
+        await _release(other)
+        await _release(writer)
+        await sweep_task
+        await _release(next_sync)
+        await _release(next_write)

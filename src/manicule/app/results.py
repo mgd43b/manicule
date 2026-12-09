@@ -38,6 +38,7 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from manicule.core.version import CORE_VERSION
+from manicule.core.write_timing import WriteTiming
 
 CONTRACT_VERSION = CORE_VERSION
 """What ``version`` reports. The surfaces version with the core, not separately."""
@@ -1132,6 +1133,24 @@ class SourceDocumentsDeleted(Payload):
 
     source: str
     deleted: int
+
+
+class AuthoringAdmission(Payload):
+    """Aggregate in-flight and completed authoring timings in this serving process."""
+
+    timings: list[WriteTiming]
+
+
+class DocumentAuthoringStatus(Payload):
+    """The current durable file and index state of an authorable slug."""
+
+    in_progress: bool
+    file_present: bool
+    matches_expected_body: bool | None
+    index_present: bool
+    index_path_unverified: bool = False
+    indexed_current_file: bool
+    member: bool
 
 
 class DocumentCreated(Payload):
@@ -3455,6 +3474,7 @@ __all__ = [
     "AuditEntry",
     "AuditPage",
     "AuthProviders",
+    "AuthoringAdmission",
     "AvailablePlugin",
     "BackupReport",
     "Check",
@@ -3477,6 +3497,7 @@ __all__ = [
     "ConversationSummary",
     "ConversationTurn",
     "Diagnosis",
+    "DocumentAuthoringStatus",
     "DocumentChunk",
     "DocumentCreated",
     "DocumentDeleted",
