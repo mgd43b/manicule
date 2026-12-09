@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.35](https://github.com/mgd43b/manicule/compare/v0.2.34...v0.2.35) (2026-12-09)
+
+
+### Bug Fixes
+
+* keep authoring admission open during background maintenance ([#603](https://github.com/mgd43b/manicule/issues/603)) ([c00d069](https://github.com/mgd43b/manicule/commit/c00d069dc78e662877a8b5f20ab7acd1ddf427b4))
+
 ## [0.2.34](https://github.com/mgd43b/manicule/compare/v0.2.33...v0.2.34) (2026-12-08)
 
 
