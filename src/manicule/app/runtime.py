@@ -39,7 +39,7 @@ from pydantic import (
     model_serializer,
 )
 
-from manicule.app.barrier import DerivedBarrier
+from manicule.app.barrier import OTHER_SLOT, DerivedBarrier
 from manicule.app.results import ApiKeySummary, Check, CheckState, UserSummary
 from manicule.app.sensitive import sensitive_instances as configured_sensitive_instances
 from manicule.config.loader import load_settings
@@ -480,18 +480,22 @@ class Runtime:
         """Process-local half of the filesystem-pinned derived mutation barrier."""
         return self._barrier
 
-    def derived_mutation_guard(self) -> AbstractAsyncContextManager[None]:
+    def derived_mutation_guard(
+        self, operation: str = "exclusive_maintenance", *, opportunistic: bool = False
+    ) -> AbstractAsyncContextManager[None]:
         """Hold every derived publication off, and wait for the running ones, reentrantly.
 
         The exclusive side of :class:`~manicule.app.barrier.DerivedBarrier`, and what reset,
         rebuild, re-embed, reconciliation, the sweeps and a standalone or forced publication
         take. It waits for every source lease to drain and closes admission while it does.
         """
-        return self._barrier.exclusive()
+        return self._barrier.exclusive(operation, opportunistic=opportunistic)
 
-    def derived_source_lease(self, source: str) -> AbstractAsyncContextManager[None]:
+    def derived_source_lease(
+        self, source: str, *, operation: str = "source_sync"
+    ) -> AbstractAsyncContextManager[None]:
         """One run of ``source`` for its whole lifecycle, alongside runs of other slots."""
-        return self._barrier.source(source)
+        return self._barrier.source(source, operation=operation)
 
     def derived_publication_guard(self, source: str) -> AbstractAsyncContextManager[None]:
         """One document of ``source``: covered by its run's lease, exclusive when standalone."""
@@ -660,7 +664,7 @@ class Runtime:
         built = self._built("prepared_vectors")
         if built is not None:
             return cast("VectorStore", built)
-        async with self.derived_mutation_guard():
+        async with self.derived_mutation_guard("vector_initialization"):
             return await self._once("prepared_vectors", self._build_prepared_vectors)
 
     async def retriever(self) -> Retrieving:
@@ -1136,7 +1140,7 @@ class Runtime:
         built = self._built("pipeline")
         if built is not None:
             return cast("IngestPipeline", built)
-        async with self.derived_mutation_guard():
+        async with self.derived_mutation_guard("pipeline_initialization"):
             return await self._once("pipeline", self._build_pipeline)
 
     @asynccontextmanager
@@ -1491,6 +1495,21 @@ class _Ingestion:
     def __init__(self, runtime: Runtime) -> None:
         self._runtime = runtime
 
+    def authoring_lease(self, source: str) -> AbstractAsyncContextManager[None]:
+        return self._runtime.derived_source_lease(source)
+
+    async def index_authored_path(self, path: Path, *, name: str, force: bool = False) -> RunReport:
+        from manicule.connectors.filesystem import FilesystemConnector  # noqa: PLC0415
+
+        source = await self._runtime.connector(name)
+        if not isinstance(source, FilesystemConnector):
+            raise AssemblyError("the authoring source is not a filesystem connector")
+        connector = await asyncio.to_thread(source.for_file, path)
+        async with self._runtime.leased_pipeline(name) as pipeline:
+            if force:
+                return await self._forced(connector, pipeline, limit=None)
+            return await pipeline.run(connector)
+
     async def index_path(
         self,
         path: Path,
@@ -1641,17 +1660,14 @@ class _Ingestion:
     ) -> Reconciliation:
         """Enumerate one connector's source and soft-delete what left it.
 
-        The whole pass, enumeration included, runs under the exclusive side of the derived-index
-        barrier, and only
-        the step that soft-deletes takes the backup window (``Runtime.maintenance_window``): a
+        Automatic passes for non-authoring sources lease their source through enumeration and
+        apply. This still excludes same-source publishers and derived resets, while a remote
+        inventory can run alongside authoring. Automatic passes for the authoring source wait
+        for an ordinary-source boundary. Explicit passes take normal exclusive priority.
+
+        Only the step that soft-deletes takes the backup window (``Runtime.maintenance_window``): a
         backup waits for that step, not for an enumeration that can take minutes, and a pass
         that finds a backup running declines with ``blocked`` set and deletes nothing.
-
-        The exclusive side waits for every running sync to drain and keeps new ones out, which
-        is what keeps a sync of the same connector from publishing documents between the
-        inventory and the diff — the race the inventory's own newer-evidence rule would
-        otherwise have to catch. It also holds a write to the authoring source behind it
-        (``docs/memory-authoring.md`` §4.4), which is the price of that guarantee.
 
         The connector is built first and outside the guard: building it is where a missing
         session surfaces, and a pass that cannot authenticate should not queue behind a sync
@@ -1666,7 +1682,13 @@ class _Ingestion:
         built = await self._runtime.connector(connector)
         store = cast("IngestStore", await self._runtime.documents())
         await _hold_pinned_identity(built, store)
-        async with self._runtime.derived_mutation_guard():
+        if eligible is not None and self._runtime.derived_barrier.slot_of(connector) == OTHER_SLOT:
+            guard = self._runtime.derived_source_lease(connector, operation="reconciliation")
+        else:
+            guard = self._runtime.derived_mutation_guard(
+                "reconciliation", opportunistic=eligible is not None
+            )
+        async with guard:
             if eligible is not None:
                 # Asked here, under the guard, and not before queuing for it: see the port.
                 state = standing(
@@ -1711,14 +1733,14 @@ class _Ingestion:
             recorded = held.get("scope") if isinstance(held, dict) else None
             if isinstance(store, ReconciliationStore) and not isinstance(recorded, str):
                 return Reconciliation(connector=connector, refused="no deletion proposal exists")
-            async with self._runtime.derived_mutation_guard():
+            async with self._runtime.derived_mutation_guard("reconciliation_proposal"):
                 return await discard_proposed_deletion(
                     connector, store, scope=recorded if isinstance(recorded, str) else None
                 )
         built = await self._runtime.connector(connector)
         await _hold_pinned_identity(built, store)
         scope = connector_scope(built)
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reconciliation_proposal"):
             # Only the apply takes the window: it removes documents, where discarding keeps them.
             async with self._runtime.maintenance_window() as blocked:
                 if blocked:
@@ -1961,7 +1983,7 @@ class _Ingestion:
         )
 
     async def rebuild_run(self, snapshot_run_id: str, owner: str):  # noqa: ANN202
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("rebuild"):
             return await self._rebuild_run_guarded(snapshot_run_id, owner)
 
     async def _rebuild_run_guarded(self, snapshot_run_id: str, owner: str):  # noqa: ANN202
@@ -1985,7 +2007,7 @@ class _Ingestion:
             return None
 
     async def reembed_plan(self) -> tuple[ReembedPlan, str, int]:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed_plan"):
             return await self._reembed_plan_guarded()
 
     async def _reembed_plan_guarded(self) -> tuple[ReembedPlan, str, int]:
@@ -2016,7 +2038,7 @@ class _Ingestion:
             await discard_reembed_snapshot(corpus, commitment.snapshot.id)
 
     async def reembed_start(self, run_id: str, owner_token: str) -> ReembedRun:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed"):
             return await self._reembed_start_guarded(run_id, owner_token)
 
     async def _reembed_start_guarded(self, run_id: str, owner_token: str) -> ReembedRun:
@@ -2071,7 +2093,7 @@ class _Ingestion:
             raise
 
     async def reembed_resume(self, run_id: str, owner_token: str) -> ReembedRun:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed"):
             return await self._reembed_resume_guarded(run_id, owner_token)
 
     async def _reembed_resume_guarded(self, run_id: str, owner_token: str) -> ReembedRun:
@@ -2115,7 +2137,7 @@ class _Ingestion:
         ).get(run_id)
 
     async def reembed_abandon(self, run_id: str, owner_token: str) -> ReembedRun:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed"):
             return await self._reembed_abandon_guarded(run_id, owner_token)
 
     async def _reembed_abandon_guarded(self, run_id: str, owner_token: str) -> ReembedRun:
@@ -2129,7 +2151,7 @@ class _Ingestion:
         return await authority.abandon(run_id, lease=lease)
 
     async def reembed_cleanup(self, run_id: str) -> bool:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed_cleanup"):
             return await self._reembed_cleanup_guarded(run_id)
 
     async def _reembed_cleanup_guarded(self, run_id: str) -> bool:
@@ -2147,7 +2169,7 @@ class _Ingestion:
 
     async def reembed_recover_pending(self) -> ReembedRecovery:
         """Resume ownerless runs after a serving-process restart, scoped to this workspace."""
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed_recovery", opportunistic=True):
             return await self._reembed_recover_pending_guarded()
 
     async def _reembed_recover_pending_guarded(self) -> ReembedRecovery:
@@ -2202,7 +2224,9 @@ class _Ingestion:
         return await migrate_legacy_snapshots(
             store,
             BlobStore(self._runtime.require_engine(), self._runtime.settings.data_dir),
-            lease=self._runtime.derived_source_lease,
+            lease=lambda source: self._runtime.derived_source_lease(
+                source, operation="legacy_snapshot_migration"
+            ),
             isolate_failures=True,
         )
 
@@ -2294,7 +2318,7 @@ class _Ingestion:
         return run
 
     async def reindex(self, document_id: str) -> ReindexReport:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("document_reindex"):
             return await self._reindex_guarded(document_id)
 
     async def _reindex_guarded(self, document_id: str) -> ReindexReport:
@@ -2319,7 +2343,7 @@ class _Ingestion:
                 store=store,  # pyright: ignore[reportArgumentType] - it satisfies IngestStore
                 batch=batch,
             )
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reembed"):
             return await re_embed_all(
                 store=store,  # pyright: ignore[reportArgumentType] - it satisfies IngestStore
                 pipeline=await self._runtime.pipeline(),
@@ -2330,7 +2354,7 @@ class _Ingestion:
     async def reparse_stale(self, *, batch: int, dry_run: bool = False) -> StaleSweep:
         if dry_run:
             return await self._reparse_stale_guarded(batch=batch, dry_run=True)
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reparse"):
             return await self._reparse_stale_guarded(batch=batch, dry_run=False)
 
     async def _reparse_stale_guarded(self, *, batch: int, dry_run: bool = False) -> StaleSweep:
@@ -2391,7 +2415,9 @@ class _Ingestion:
             # Each page releases SQLite and the backup lock before asking for them again.
             await asyncio.sleep(0)
 
-    async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
+    async def sweep_vectors(
+        self, *, batch: int, soft_delete_grace_s: float, opportunistic: bool = False
+    ) -> SweepResult:
         """One bounded pass of the tombstone sweep, the soft-delete purge and blob collection.
 
         Holds the backup lock shared for the whole pass (:meth:`maintenance_hold`), so a hot
@@ -2420,7 +2446,9 @@ class _Ingestion:
             sweep_vectors,
         )
 
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard(
+            "vector_sweep", opportunistic=opportunistic
+        ):
             vectors = await self._runtime.vectors()
             if not isinstance(vectors, VectorSweepTarget):
                 # Said rather than skipped. `VectorStore` does not require chunk-level
@@ -2485,7 +2513,7 @@ class _Ingestion:
     async def rescan_stale_relations(self, *, batch: int, dry_run: bool = False) -> RelationSweep:
         if dry_run:
             return await self._rescan_stale_relations_guarded(batch=batch, dry_run=True)
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("relation_rescan"):
             return await self._rescan_stale_relations_guarded(batch=batch, dry_run=False)
 
     async def _rescan_stale_relations_guarded(
@@ -2527,7 +2555,7 @@ class _Ingestion:
     async def redetect_stale_glossary(self, *, batch: int, dry_run: bool = False) -> GlossarySweep:
         if dry_run:
             return await self._redetect_stale_glossary_guarded(batch=batch, dry_run=True)
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("glossary_redetect"):
             return await self._redetect_stale_glossary_guarded(batch=batch, dry_run=False)
 
     async def _redetect_stale_glossary_guarded(
@@ -4213,7 +4241,7 @@ class _Maintenance:
         the reset at a durable terminal or retryable boundary.
         """
 
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reset"):
             lifecycle = self._source_lifecycle(await self._runtime.documents())
             return await self._reset_derived_joined(lifecycle)
 
@@ -4356,7 +4384,7 @@ class _Maintenance:
         # `_retarget_index_state` would then overwrite the newly published pointer with the old
         # space. The data directory's writer lock does not close either, because it excludes
         # other *processes* and this is two tasks inside one served one.
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("vector_migration"):
             return await self._migration(target, report, dry_run=False)
 
     async def _migration(
@@ -4627,7 +4655,7 @@ class _Maintenance:
         )
 
         lifecycle = self._source_lifecycle(await self._runtime.documents())
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("reset"):
             outcome = await self._reset_derived_joined(lifecycle)
         return LifecycleOutcome(
             operation=LifecycleOperation.RESET_DERIVED,
@@ -4650,7 +4678,7 @@ class _Maintenance:
         ).plan_derived_generation_cleanup()
 
     async def cleanup_derived_generations(self) -> LifecycleOutcome:
-        async with self._runtime.derived_mutation_guard():
+        async with self._runtime.derived_mutation_guard("generation_cleanup"):
             return await self._cleanup_derived_generations_guarded()
 
     async def _cleanup_derived_generations_guarded(

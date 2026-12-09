@@ -146,10 +146,11 @@ file is not a reason to go asynchronous — and a filesystem watcher firing afte
 **What a write waits for, stated exactly.** It publishes under the authoring source's slot of the
 derived-index barrier (`docs/ingest.md` §8.4), so it does not queue behind a background sync of
 another source — one parked on its server, say — and is searchable the moment it returns. It does
-queue behind three things: another run of the authoring source itself (a watcher batch, or a sync of
-that source), maintenance that is running or waiting (a reset, a rebuild, a reconciliation pass or
-the sweep, each of which waits for running syncs and closes admission while it does), and the
-queues no barrier covers (the embedder, the parse pool and the SQLite writer). The first write
+queue behind another run of the authoring source itself, an exclusive holder already running,
+or required exclusive work such as a requested reset or rebuild. A due vector sweep leaves
+authoring open while the current background sync runs, then reserves the next turn.
+Automatic reconciliation of another source
+uses that source's lease. The embedder, parse pool and SQLite writer have their own queues. The first write
 on a process that has not built its pipeline yet builds it under the exclusive side, so it also
 waits for any sync running at that moment, an acquisition-only one included; a served process
 builds it once, ahead of its syncs. A write that
@@ -157,6 +158,13 @@ loses any of those races still returns the typed outcome and the kept file's pat
 turns into fire-and-forget indexing. A write does no placement counting: the `collected` and
 `uncollected` totals an explicit `index_path` reports are two reads over the corpus that a write
 has no use for.
+
+The MCP tool `authoring_admission` reports completed timings and in-flight counts and ages
+for the authoring mutex, derived admission, SQLite writer queue, file mutation, index
+publication, and the whole request. Publication includes any admission and writer waits it
+encounters. Completed waits are grouped by their initial blocker and in-flight waits report
+the current blocker. Categories are operation names. The report contains no source names,
+paths, slugs, or content and lives only in the serving process.
 
 ### 4.5 Partial failure: keep the file
 
@@ -173,6 +181,16 @@ with the payload still attached, the same way it reports an ingest run that must
 `Envelope.one_outcome_shape` holds the pair together: a failed `document_create` envelope may carry
 data only for a document that reports itself unindexed, and only when the error beside it names the
 same path.
+
+After an MCP client deadline, call `document_authoring_status(collection, slug)` before
+retrying. Supply `expected_body` for a create or overwrite to check whether the submitted
+revision reached disk. If `in_progress` is true, recheck after the write settles. The file can
+contain the new revision while the index still contains the old one. When both
+`indexed_current_file` and `member` are true, the current file is indexed in the collection.
+A later sync can publish a kept file. For a timed-out remove, an absent file with
+`index_present: true` means the index deletion still needs to complete. A retry of the remove
+can finish that step. If `index_path_unverified` is true, the index has a candidate sidecar entry
+whose local snapshot path is ambiguous. Sync the configured source before retrying.
 
 ### 4.6 Overwrite is refused by default
 

@@ -276,8 +276,10 @@ async def test_a_failing_sweep_does_not_end_the_loop() -> None:
     service, ingestion = service_with({})
     calls = 0
 
-    async def failing(*, batch: int, soft_delete_grace_s: float) -> SweepResult:
-        del batch, soft_delete_grace_s
+    async def failing(
+        *, batch: int, soft_delete_grace_s: float, opportunistic: bool = False
+    ) -> SweepResult:
+        del batch, soft_delete_grace_s, opportunistic
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -1260,8 +1262,10 @@ async def test_an_unexpected_sweep_failure_does_not_end_the_loop() -> None:
     service, ingestion = service_with({})
     calls = 0
 
-    async def failing(*, batch: int, soft_delete_grace_s: float) -> SweepResult:
-        del batch, soft_delete_grace_s
+    async def failing(
+        *, batch: int, soft_delete_grace_s: float, opportunistic: bool = False
+    ) -> SweepResult:
+        del batch, soft_delete_grace_s, opportunistic
         nonlocal calls
         calls += 1
         if calls == 1:

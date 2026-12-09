@@ -24,6 +24,7 @@ asked for, which is how other suites prove a dry run stayed one. Anything else m
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
@@ -35,7 +36,8 @@ from fastmcp import Client
 from fastmcp.tools.function_tool import FunctionTool
 
 from manicule.app.service import ApplicationService
-from manicule.config.settings import ConnectorSettings
+from manicule.config.settings import AuthoringSettings, ConnectorSettings
+from manicule.connectors.filesystem import FilesystemConnector
 from manicule.core.acquisition import AcquisitionRun, AcquisitionRunState
 from manicule.mcp.server import TOOL_NAMES, build_server
 from tests.app.fakes import FakeBackend, make_chunk, make_document
@@ -43,6 +45,7 @@ from tests.mcp.qualification import COLLECTION, build_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from mcp.types import Tool
 
@@ -258,8 +261,12 @@ async def test_the_mutations_and_the_reads_together_are_the_whole_surface(
 def _installation(backend: FakeBackend) -> FakeBackend:
     """Everything the fakes hold, with the moving parts named in this module's docstring
     cleared so that two snapshots of an unchanged installation compare equal."""
-    copied = copy.deepcopy(backend)
+    # Connector instances are read handles, while their configuration is still compared below.
+    copied = copy.deepcopy(
+        backend, {id(handle): handle for handle in backend.ingestion_.connectors.values()}
+    )
     copied.retriever_.seen.clear()
+    copied.ingestion_.asked.clear()
     copied.telemetry_.queries.clear()
     # Instrumentation, on the same terms as `retriever_.seen`: a record that a build was
     # *asked for*, which other suites use to prove a dry run stayed a dry run. The dry run
@@ -270,7 +277,9 @@ def _installation(backend: FakeBackend) -> FakeBackend:
     return copied
 
 
-async def test_a_tool_that_says_it_reads_leaves_the_installation_as_it_found_it() -> None:
+async def test_a_tool_that_says_it_reads_leaves_the_installation_as_it_found_it(
+    tmp_path: Path,
+) -> None:
     """Every read-only tool called for real, and the whole backend compared across the call.
 
     The arguments below are written down, and a read-only tool missing from them fails rather
@@ -285,6 +294,14 @@ async def test_a_tool_that_says_it_reads_leaves_the_installation_as_it_found_it(
     which is the only branch of it that opens a connection.
     """
     service, backend = await build_fixture()
+    corpus = tmp_path / "corpus"
+    await asyncio.to_thread(corpus.mkdir)
+    backend.settings.authoring = AuthoringSettings(
+        source="snapshot-source", collections=(COLLECTION,)
+    )
+    backend.ingestion_.connectors["snapshot-source"] = FilesystemConnector(
+        corpus, name="snapshot-source"
+    )
     await backend.ingestion_.reembed_start("read-run", "owner")
     now = datetime(2026, 8, 15, tzinfo=UTC)
     backend.settings.connectors["snapshot-source"] = ConnectorSettings.model_validate(
@@ -312,6 +329,8 @@ async def test_a_tool_that_says_it_reads_leaves_the_installation_as_it_found_it(
     collection_id = next(iter(backend.organization_.collections))
 
     arguments: dict[str, dict[str, Any]] = {
+        "authoring_admission": {},
+        "document_authoring_status": {"collection": COLLECTION, "slug": "missing"},
         "search": {"query": "admission control", "collections": [COLLECTION], "limit": 3},
         "document_list": {},
         "document_get": {"document_id": document_id, "chunks": True},
@@ -362,6 +381,7 @@ async def test_a_tool_that_says_it_reads_leaves_the_installation_as_it_found_it(
             assert _installation(backend) == before, (
                 f"{name} says it reads and it changed something"
             )
+    assert await asyncio.to_thread(lambda: list(corpus.iterdir())) == []
 
 
 async def test_retrieval_writes_exactly_the_one_row_the_annotation_admits_to() -> None:

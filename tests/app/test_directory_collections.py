@@ -13,7 +13,9 @@ The filesystem is real and the ingest is faked, for the reason ``test_document_c
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,7 @@ from manicule.config.settings import (
 )
 from manicule.core.errors import PolicyError, UnknownEntityError
 from manicule.core.organization import CollectionRule, directory_prefix
+from manicule.core.provenance import LocalSnapshot, Provenance, SourceMetadata
 from manicule.mcp.server import build_server
 from tests.app.fakes import FakeBackend, make_chunk, make_document
 from tests.app.test_document_create import (
@@ -297,6 +300,54 @@ async def test_a_write_that_fails_takes_back_what_it_made(
 
     assert written_under(root) == []
     assert collection_names(backend) == []
+
+
+@pytest.mark.parametrize("lost_slug", [False, True])
+async def test_a_file_failure_after_the_deadline_keeps_the_timeout_and_its_cause(
+    root: Path, monkeypatch: pytest.MonkeyPatch, lost_slug: bool
+) -> None:
+    service, backend = await directory_service(root)
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    armed: asyncio.Future[asyncio.Timeout] = loop.create_future()
+
+    def fail_write(target: Path, _content: str, *, replace: bool) -> None:
+        del replace
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        target.parent.mkdir()
+        if lost_slug:
+            target.write_text("# The winner\n", encoding="utf-8")
+            raise FileExistsError(17, "exists", str(target))
+        raise PermissionError(13, "read-only file system", str(target))
+
+    async def create() -> None:
+        async with asyncio.timeout(None) as deadline:
+            armed.set_result(deadline)
+            await service.document_create(collection="journal", slug="x", body=BODY)
+
+    monkeypatch.setattr("manicule.app.service._write_authored", fail_write)
+    task = asyncio.create_task(create())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        (await armed).reschedule(loop.time())
+        # Let the deadline callback run and deliver cancellation to the waiting task before
+        # the worker is allowed to fail.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(TimeoutError) as outcome:
+            await task
+        cancellation = outcome.value.__cause__
+        assert isinstance(cancellation, asyncio.CancelledError)
+        assert isinstance(cancellation.__cause__, FileExistsError if lost_slug else PermissionError)
+        assert task.cancelling() == 0
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert collection_names(backend) == (["journal"] if lost_slug else [])
+    assert written_under(root) == (["journal", "journal/x.md"] if lost_slug else [])
 
 
 async def test_a_collection_created_by_another_writer_first_is_used(
@@ -676,14 +727,19 @@ async def test_move_out_of_an_excluded_directory_is_refused(root: Path) -> None:
     assert collection_names(backend) == []
 
 
+@pytest.mark.parametrize("file_present", [True, False])
 async def test_remove_retires_the_entry_a_sidecar_identity_was_stored_under(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, file_present: bool
 ) -> None:
     """Ingestion keys a file whose manifest declares an identity on that identity, not the path."""
     (root / "journal").mkdir()
-    (root / "journal" / "x.md").write_text("# Mirrored\n", encoding="utf-8")
+    target = root / "journal" / "x.md"
+    if file_present:
+        target.write_text("# Mirrored\n", encoding="utf-8")
     service, backend = await directory_service(root)
-    mirrored = make_document("default", source=SOURCE, source_id="page-1", title="x")
+    mirrored = make_document("default", source=SOURCE, source_id="page-1", title="x").model_copy(
+        update={"uri": target.as_uri()}
+    )
     backend.store.add(mirrored, make_chunk(mirrored))
 
     def declares(target: Path) -> str:
@@ -695,8 +751,64 @@ async def test_remove_retires_the_entry_a_sidecar_identity_was_stored_under(
     removed = await service.document_remove(collection="journal", slug="x")
 
     assert removed.index_removed is True
+    assert removed.file_removed is file_present
     assert removed.document_id == mirrored.id
     assert backend.store.deleted == [(mirrored.id, "soft")]
+
+
+async def test_remove_preserves_a_different_file_with_the_same_sidecar_id(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "journal").mkdir()
+    target = root / "journal" / "x.md"
+    target.write_text("# Mirrored\n", encoding="utf-8")
+    service, backend = await directory_service(root)
+    other = make_document("default", source=SOURCE, source_id="page-1", title="other").model_copy(
+        update={"uri": target.with_name("other.md").as_uri()}
+    )
+    backend.store.add(other, make_chunk(other))
+
+    def declares(_target: Path) -> str:
+        return "page-1"
+
+    monkeypatch.setattr("manicule.app.service._declared_identity", declares)
+
+    removed = await service.document_remove(collection="journal", slug="x")
+
+    assert removed.file_removed
+    assert not removed.index_removed
+    assert backend.store.deleted == []
+
+
+async def test_remove_refuses_a_legacy_sidecar_entry_without_a_verifiable_local_path(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "journal").mkdir()
+    target = root / "journal" / "x.md"
+    target.write_text("# Mirrored\n", encoding="utf-8")
+    service, backend = await directory_service(root)
+    uri = "https://example.test/page"
+    old = make_document(
+        "default",
+        source=SOURCE,
+        source_id="page-1",
+        provenance=Provenance(
+            source=SourceMetadata(canonical_uri=uri), snapshot=LocalSnapshot(path=".")
+        ),
+    ).model_copy(update={"uri": uri})
+    backend.store.add(old, make_chunk(old))
+
+    def declares(_target: Path) -> str:
+        return "page-1"
+
+    monkeypatch.setattr("manicule.app.service._declared_identity", declares)
+
+    status = await service.document_authoring_status(collection="journal", slug="x")
+    assert status.index_path_unverified
+    with pytest.raises(PolicyError, match="cannot verify this slug"):
+        await service.document_remove(collection="journal", slug="x")
+    assert written_under(root) == ["journal", "journal/x.md"]
+    assert backend.store.deleted == []
 
 
 async def test_move_reindexes_the_destination_once_the_original_is_retired(root: Path) -> None:

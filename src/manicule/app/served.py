@@ -671,7 +671,7 @@ class Scheduler:
         while True:
             await self._sleep(interval_s)
             try:
-                swept = await self._service.sweep_vectors()
+                swept = await self._service.sweep_vectors(opportunistic=True)
             except asyncio.CancelledError:
                 raise
             except (ManiculeError, ValueError, OSError) as exc:
@@ -796,9 +796,8 @@ class Scheduler:
         and made a restart that met another process's migration lease refuse to start. It runs
         here instead, after serving has begun, and is inspectable as :attr:`legacy_migration`.
 
-        **It retries until a pass finishes with nothing deferred.** A deferral means another
-        process holds a connector's migration lease, which is a state that ends by itself, so
-        the right response is to wait and try again, not to fail. It is announced once per wait
+        **It retries until a pass finishes with nothing deferred.** A live migration lease or
+        a retired journal run pending cleanup can defer a connector. This is announced once per wait
         rather than once per retry. A pass that fails is counted, named by class only, and
         retried on a slower cadence. Nothing here ends the task but completion or cancellation:
         a migration that silently stopped would leave the data half-migrated with no sign of it.
@@ -854,9 +853,9 @@ class Scheduler:
                     if not announced_wait:
                         announced_wait = True
                         announce(
-                            "legacy snapshot ownership migration is waiting: another process "
-                            "holds a migration lease; retrying every "
-                            f"{LEGACY_MIGRATION_RETRY_S:g}s"
+                            "legacy snapshot ownership migration is waiting for a migration lease "
+                            "or retired journal cleanup. Retrying every "
+                            f"{LEGACY_MIGRATION_RETRY_S:g}s."
                         )
                     record.running = False
                     await self._sleep(LEGACY_MIGRATION_RETRY_S)

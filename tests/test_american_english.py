@@ -228,6 +228,11 @@ EXTERNAL: tuple[tuple[str, str], ...] = (
         "not a longer fragment.",
     ),
     (
+        "cancelling()",
+        "asyncio.Task exposes the pending cancellation count under this name. The authoring "
+        "deadline regression checks that the timeout consumed the cancellation request.",
+    ),
+    (
         "isCancelled",
         "Microsoft Graph's event property, which the Outlook connector selects by name and the "
         "synthetic Graph serves under it. Respelled, the request would ask for a property that "

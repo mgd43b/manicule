@@ -1218,10 +1218,12 @@ used to be one reentrant lock, which also made it what let one source's wait on 
 every other publication in the process, a document an assistant had just written included. It has
 three ways in (`manicule.app.barrier`):
 
-- **Exclusive** — maintenance. One holder; it closes admission the moment it starts waiting,
-  waits for every running source to finish, then runs alone. A stream of syncs cannot starve it,
-  and a canceled waiter reopens admission. Reentrant, and it covers every lease and publication
-  taken inside it.
+- **Exclusive** — maintenance. Required work such as a reset closes admission the moment it
+  starts waiting, then holds the barrier alone. Scheduled vector sweeps and startup re-embedding
+  recovery leave authoring open while the current ordinary-source lease runs. When that slot
+  drains, they reserve the next turn and allow any active authoring to finish. Required work
+  keeps priority while background maintenance is waiting for that boundary. An exclusive hold
+  covers leases and publications taken inside it.
 - **Source lease** — one run of one source, for its whole lifecycle (`IngestPipeline.run`). There
   are two slots: one belongs to the configured authoring source, the other to every other source
   together. A write to the authoring source therefore runs beside a background sync of anything
@@ -1233,17 +1235,15 @@ three ways in (`manicule.app.barrier`):
   by the exclusive side; a bare call with neither takes the exclusive side, so a forced ingest, an
   archive import and a corpus sweep are as strict as they were.
 
-Reentrancy is by hold, not by task: each acquisition pushes a record onto a context variable that
-child tasks inherit and marks it spent before it releases, so a task that outlives its lease finds
-the hold spent and must acquire again. A lease holder asking for the exclusive side, or for another
+Each acquisition pushes a hold onto a context variable that child tasks inherit. When its
+block exits, publications that already entered keep the hold until they finish, and later
+publications must acquire again. A lease holder asking for the exclusive side, or for another
 source's lease, is refused with a `BarrierError` instead of waited on, since either would wait for
 itself. The reset epoch is still checked *after* admission, which is what fails a handle that
 queued behind a reset.
 
-What it does **not** do: it is the process-local half only (§6.5's flock is the cross-process
-half), it bounds neither the embedder lock above nor the parse pool nor the SQLite writer queue,
-and a maintenance task that is waiting closes admission, so a write behind one queues behind that
-task's wait for running syncs. The scheduler's reconciliation and sweep passes are such tasks.
+The barrier covers one process. The data-directory flock covers other processes (§6.5).
+The embedder, parse pool and SQLite writer use their own queues.
 
 **The mutation lock is keyed, and that is the whole reason it is affordable.** A document's
 vectors are staged and its relational publication is flipped under this lock; what must not
@@ -1253,14 +1253,12 @@ installation for the length of it, to fix a problem no two unrelated pages have.
 dropped when the last holder leaves, so a sweep does not accumulate one lock per row it has
 finished with.
 
-**A reconciliation pass takes the exclusive side of the derived-index barrier and, to delete, the
-backup window.** That is the runtime's process-wide barrier, the one every sweep, reset, rebuild and
-re-embed also takes exclusively and every sync takes as a source lease, and the runtime's reconcile
-operation (`_Ingestion.reconcile`) holds it for the whole pass, source enumeration included. The
-pass waits for every running sync and keeps new ones out, so a pass and a sync of the same
-connector cannot interleave in one process: the pass does not begin between a sync's publications,
-and the sync does not publish between the pass's inventory and its diff. The one other thing a
-pass takes is the backup window (`Runtime.maintenance_window`, §11.2), and only around the step
+**Reconciliation holds the barrier through enumeration and apply.** An explicit pass takes
+exclusive admission. An automatic pass for an ordinary source holds its source lease so it
+can enumerate alongside authoring. An automatic pass for the authoring source waits for the
+ordinary-source slot to drain before taking exclusive admission. Each route excludes syncs of the reconciled source
+and required exclusive work while the pass runs. A pass also takes the backup window
+(`Runtime.maintenance_window`, §11.2), only around the step
 that soft-deletes: a backup waits for that step and never for the enumeration, and a pass that
 finds a backup running declines with `blocked` and deletes nothing. It is not a row in the
 table because it is not per document and excludes nothing across processes, which is the

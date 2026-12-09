@@ -14,26 +14,38 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
+import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, override
 
 import pytest
 from sqlalchemy import text
 
+from manicule.app import service as app_service
 from manicule.app.runtime import Runtime
+from manicule.app.served import Scheduler, SchedulerConfiguration
 from manicule.app.service import ApplicationService
 from manicule.config.settings import AuthoringSettings, ConnectorSettings, Settings
+from manicule.connectors.sidecar import manifest_path_for
 from manicule.container import keys
 from manicule.core.errors import PolicyError
 from manicule.core.ids import document_id
 from manicule.plugins.registry import discover
 from manicule.storage import acquisition
+from manicule.storage.engine import writer_slot
+from tests.api.live import serving
 from tests.fakes import HashEmbedder
 from tests.ingest import fakes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
     from pathlib import Path
+
+    from fastmcp import Client
+
+    from manicule.app.results import VectorSweepReport
+    from manicule.core.write_timing import WriteTiming
 
 WORKSPACE = "alpha"
 AUTHORED = "authored"
@@ -143,6 +155,36 @@ async def _within(awaitable: Any, doing: str) -> Any:
             return await awaitable
     except TimeoutError:
         pytest.fail(f"{doing} did not finish while the other source was parked")
+
+
+async def _active_stage(service: ApplicationService, operation: str, stage: str) -> WriteTiming:
+    async with asyncio.timeout(PATIENCE_S):
+        while True:
+            for timing in service.authoring_admission().timings:
+                if timing.operation == operation and timing.stage == stage and timing.in_flight:
+                    return timing
+            await asyncio.sleep(0)
+
+
+async def _with_deadline[T](work: Awaitable[T], armed: asyncio.Future[asyncio.Timeout]) -> T:
+    async with asyncio.timeout(None) as timeout:
+        armed.set_result(timeout)
+        return await work
+
+
+async def _mcp_authoring_state(
+    client: Client[Any], slug: str, *, file_present: bool
+) -> dict[str, Any]:
+    async with asyncio.timeout(PATIENCE_S):
+        while True:
+            result = await client.call_tool(
+                "document_authoring_status", {"collection": "memories", "slug": slug}
+            )
+            envelope = dict(result.structured_content or {})
+            assert envelope["ok"], envelope
+            state = dict(envelope["data"])
+            if state["in_progress"] and state["file_present"] is file_present:
+                return state
 
 
 class _GatedRun:
@@ -310,7 +352,455 @@ async def test_a_canceled_write_does_not_wedge_the_authoring_slot(
     assert created.indexed
 
 
+async def test_deadline_while_waiting_for_the_authoring_mutex_leaves_no_file(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    gate = fakes.Gate()
+    async with _background(opened, AUTHORED, gate):
+        await gate.wait_for(1)
+        holder = asyncio.create_task(
+            service.document_create(collection="memories", slug="holder", body="the first write")
+        )
+        await _active_stage(service, "document_create", "source_lease_admission")
+        armed: asyncio.Future[asyncio.Timeout] = asyncio.get_running_loop().create_future()
+        queued = asyncio.create_task(
+            _with_deadline(
+                service.document_create(
+                    collection="memories", slug="queued", body="the next write"
+                ),
+                armed,
+            )
+        )
+        try:
+            timing = await _active_stage(service, "document_create", "authoring_mutex")
+            assert timing.blocker == "document_create"
+            status = await service.document_authoring_status(collection="memories", slug="queued")
+            assert status.in_progress
+            assert not status.file_present
+
+            (await armed).reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(TimeoutError):
+                await queued
+            status = await service.document_authoring_status(collection="memories", slug="queued")
+            assert not status.in_progress
+            assert not status.file_present
+            assert not status.index_present
+            gate.open()
+            await _within(holder, "the original write")
+        finally:
+            holder.cancel()
+            queued.cancel()
+            await asyncio.gather(holder, queued, return_exceptions=True)
+
+    result = await service.document_create(
+        collection="memories", slug="queued", body="the retry after checking"
+    )
+    assert result.indexed
+
+
+async def test_deadline_after_overwrite_reports_new_file_and_stale_index(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    collection, slug, revision = "memories", "revised", "the copper bridge repair"
+    await service.document_create(collection=collection, slug=slug, body="the old wood bridge")
+    gate = fakes.Gate()
+    async with _background(opened, AUTHORED, gate):
+        await gate.wait_for(1)
+        armed: asyncio.Future[asyncio.Timeout] = asyncio.get_running_loop().create_future()
+        overwrite = asyncio.create_task(
+            _with_deadline(
+                service.document_create(
+                    collection=collection, slug=slug, body=revision, overwrite=True
+                ),
+                armed,
+            )
+        )
+        try:
+            timing = await _active_stage(service, "document_create", "source_lease_admission")
+            assert timing.blocker == "source_sync"
+            (await armed).reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(TimeoutError):
+                await overwrite
+            status = await service.document_authoring_status(
+                collection=collection, slug=slug, expected_body=revision
+            )
+            assert not status.in_progress
+            assert status.file_present
+            assert status.matches_expected_body
+            assert status.index_present
+            assert not status.indexed_current_file
+        finally:
+            overwrite.cancel()
+            await asyncio.gather(overwrite, return_exceptions=True)
+
+    result = await service.document_create(
+        collection=collection, slug=slug, body=revision, overwrite=True
+    )
+    status = await service.document_authoring_status(
+        collection=collection, slug=slug, expected_body=revision
+    )
+    assert result.indexed
+    assert status.indexed_current_file
+    assert status.member
+
+
+async def test_canceling_a_started_file_write_keeps_same_slug_operations_serialized(
+    service: ApplicationService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    write_file = app_service._write_authored  # pyright: ignore[reportPrivateUsage]
+
+    def slow_file(target: Path, content: str, *, replace: bool) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(PATIENCE_S)
+        write_file(target, content, replace=replace)
+
+    monkeypatch.setattr(app_service, "_write_authored", slow_file)
+    first = asyncio.create_task(
+        service.document_create(collection="memories", slug="file-in-flight", body="synthetic")
+    )
+    await _within(entered.wait(), "the filesystem worker starting")
+    first.cancel()
+    second = asyncio.create_task(
+        service.document_remove(collection="memories", slug="file-in-flight")
+    )
+    try:
+        waiting = await _active_stage(service, "document_remove", "authoring_mutex")
+        assert waiting.blocker == "document_create"
+        assert not first.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        removed = await _within(second, "the serialized remove")
+    assert removed.file_removed
+
+
+async def test_deadline_after_unlink_can_be_checked_and_index_removal_retried(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    collection, slug = "memories", "removed"
+    await service.document_create(collection=collection, slug=slug, body="temporary synthetic data")
+    armed: asyncio.Future[asyncio.Timeout] = asyncio.get_running_loop().create_future()
+    async with writer_slot(opened.require_engine(), "synthetic_writer"):
+        remove = asyncio.create_task(
+            _with_deadline(service.document_remove(collection=collection, slug=slug), armed)
+        )
+        try:
+            timing = await _active_stage(service, "document_remove", "sqlite_writer_admission")
+            assert timing.blocker == "synthetic_writer"
+            (await armed).reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(TimeoutError):
+                await remove
+            status = await service.document_authoring_status(collection=collection, slug=slug)
+            assert not status.in_progress
+            assert not status.file_present
+            assert status.index_present
+        finally:
+            remove.cancel()
+            await asyncio.gather(remove, return_exceptions=True)
+
+    repaired = await service.document_remove(collection=collection, slug=slug)
+    assert repaired.index_removed
+    status = await service.document_authoring_status(collection=collection, slug=slug)
+    assert not status.file_present
+    assert not status.index_present
+
+
+async def test_remove_waits_for_the_authoring_sources_sync_before_unlinking(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    collection, slug = "memories", "serialized-remove"
+    await service.document_create(collection=collection, slug=slug, body="synthetic placeholder")
+    gate = fakes.Gate()
+    async with _background(opened, AUTHORED, gate), asyncio.TaskGroup() as tasks:
+        await gate.wait_for(1)
+        removal = tasks.create_task(service.document_remove(collection=collection, slug=slug))
+        try:
+            wait = await _active_stage(service, "document_remove", "source_lease_admission")
+            assert wait.blocker == "source_sync"
+            state = await service.document_authoring_status(collection=collection, slug=slug)
+            assert state.file_present
+            assert state.in_progress
+        finally:
+            gate.open()
+        removed = await _within(removal, "removing the file once its source releases the lease")
+        assert removed.file_removed
+        assert removed.index_removed
+
+
+async def test_status_ignores_an_unrelated_slug_completing_during_its_read(
+    service: ApplicationService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    read = app_service._authored_file_state  # pyright: ignore[reportPrivateUsage]
+
+    def scan(target: Path) -> tuple[str | None, str]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(PATIENCE_S)
+        return read(target)
+
+    monkeypatch.setattr(app_service, "_authored_file_state", scan)
+    pending = asyncio.create_task(
+        service.document_authoring_status(collection="memories", slug="quiet")
+    )
+    try:
+        await _within(started.wait(), "the file status probe")
+        created = await service.document_create(
+            collection="memories", slug="elsewhere", body="unrelated synthetic note"
+        )
+        assert created.indexed
+    finally:
+        release.set()
+        observed = await _within(pending, "the status probe after another slug changed")
+    assert not observed.in_progress
+    assert not observed.file_present
+
+
+@pytest.mark.parametrize("via_sync", [False, True])
+async def test_authoring_resolves_canonical_sidecars_to_their_local_file(
+    opened: Runtime, service: ApplicationService, manicule_environment: Path, via_sync: bool
+) -> None:
+    collection, slug, body = "memories", "a-mirror", "A synthetic canonical memory"
+    target = manicule_environment / AUTHORED / collection / f"{slug}.md"
+    manifest = json.dumps(
+        {
+            "source_id": "mirror-page",
+            "canonical_uri": "https://example.test/mirror",
+            "snapshot_path": f"{collection}/{slug}.md",
+        }
+    )
+    await asyncio.to_thread(manifest_path_for(target).write_text, manifest, encoding="utf-8")
+    if via_sync:
+        await asyncio.to_thread(target.write_text, body + "\n", encoding="utf-8")
+        connector = await opened.connector(AUTHORED)
+        async with opened.leased_pipeline(AUTHORED) as pipeline:
+            await pipeline.run(connector)
+    else:
+        created = await service.document_create(collection=collection, slug=slug, body=body)
+        assert created.indexed
+        assert created.member
+    status = await service.document_authoring_status(
+        collection=collection, slug=slug, expected_body=body
+    )
+    assert status.file_present
+    assert status.indexed_current_file
+    assert not status.index_path_unverified
+    removed = await service.document_remove(collection=collection, slug=slug)
+    assert removed.document_id == document_id(WORKSPACE, AUTHORED, "mirror-page")
+    assert removed.file_removed
+    assert removed.index_removed
+
+
+async def test_mcp_deadlines_on_both_sides_of_the_file_write(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    del service  # Warm the runtime first. The server owns its own service and its mutex.
+    gate = fakes.Gate()
+    async with (
+        _background(opened, AUTHORED, gate),
+        serving(opened, web=False, allow_unauthenticated=True) as live,
+        live.mcp() as first_client,
+        live.mcp() as second_client,
+        live.mcp() as observer,
+    ):
+        await gate.wait_for(1)
+        loop = asyncio.get_running_loop()
+        first_deadline: asyncio.Future[asyncio.Timeout] = loop.create_future()
+        second_deadline: asyncio.Future[asyncio.Timeout] = loop.create_future()
+        first = asyncio.create_task(
+            _with_deadline(
+                first_client.call_tool(
+                    "document_create",
+                    {
+                        "collection": "memories",
+                        "slug": "file-kept",
+                        "body": "the retained revision",
+                    },
+                ),
+                first_deadline,
+            )
+        )
+        try:
+            await _mcp_authoring_state(observer, "file-kept", file_present=True)
+            second = asyncio.create_task(
+                _with_deadline(
+                    second_client.call_tool(
+                        "document_create",
+                        {
+                            "collection": "memories",
+                            "slug": "still-queued",
+                            "body": "the queued revision",
+                        },
+                    ),
+                    second_deadline,
+                )
+            )
+            try:
+                await _mcp_authoring_state(observer, "still-queued", file_present=False)
+                (await second_deadline).reschedule(loop.time())
+                with pytest.raises(TimeoutError):
+                    await second
+                (await first_deadline).reschedule(loop.time())
+                with pytest.raises(TimeoutError):
+                    await first
+            finally:
+                gate.open()
+                second.cancel()
+                await asyncio.gather(second, return_exceptions=True)
+
+            result = await observer.call_tool(
+                "document_authoring_status",
+                {
+                    "collection": "memories",
+                    "slug": "file-kept",
+                    "expected_body": "the retained revision",
+                },
+            )
+            envelope = dict(result.structured_content or {})
+            assert envelope["ok"], envelope
+            assert envelope["data"]["file_present"]
+            assert envelope["data"]["matches_expected_body"]
+        finally:
+            gate.open()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+
+
 # --- maintenance -----------------------------------------------------------------------------
+
+
+async def test_due_vector_maintenance_preserves_authoring_and_runs_after_sync(
+    opened: Runtime, service: ApplicationService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tick, requested, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sweep = service.sweep_vectors
+
+    async def sleep(interval: float) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == "schedule:vector-sweep":
+            await tick.wait()
+            tick.clear()
+        else:
+            await asyncio.Event().wait()
+
+    async def observed(**options: bool) -> VectorSweepReport:
+        requested.set()
+        result = await sweep(**options)
+        finished.set()
+        return result
+
+    monkeypatch.setattr(service, "sweep_vectors", observed)
+    scheduler = Scheduler(
+        service,
+        SchedulerConfiguration({}, lifecycle_interval_s=None, sweep_interval_s=60),
+        sleep=sleep,
+    )
+    gate = fakes.Gate()
+    async with _background(opened, MAIL, gate):
+        await gate.wait_for(1)
+        scheduler.start()
+        try:
+            tick.set()
+            await _within(requested.wait(), "the scheduled vector sweep becoming due")
+            assert not opened.derived_barrier.maintenance_pending
+            created = await _within(
+                service.document_create(
+                    collection="memories", slug="copper", body="Copper telescope gears"
+                ),
+                "authoring while maintenance is due",
+            )
+            found = await service.search("copper telescope", collections=["memories"], limit=5)
+            assert created.document_id in {hit.document_id for hit in found.hits}
+            assert gate.inside == 1
+            assert not finished.is_set()
+            gate.open()
+            await _within(finished.wait(), "vector maintenance after the sync")
+            assert scheduler.sweeps is not None
+            assert scheduler.sweeps.runs == 1
+        finally:
+            await scheduler.aclose()
+
+
+async def test_automatic_reconciliation_can_enumerate_alongside_authoring(
+    opened: Runtime, service: ApplicationService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = fakes.DictConnector({"page": "a synthetic source document"}, name=MAIL)
+    connector.media_types["page"] = "text/plain"
+    async with opened.leased_pipeline(MAIL) as pipeline:
+        assert (await pipeline.run(connector)).indexed == 1
+
+    opened.settings.connectors[MAIL] = ConnectorSettings(
+        type="filesystem", options={"root": str(opened.settings.data_dir)}
+    )
+    resolve = opened.connector
+    gate = fakes.Gate()
+
+    async def configured(name: str) -> Any:
+        return connector if name == MAIL else await resolve(name)
+
+    async def reconcile() -> AsyncIterator[str]:
+        await gate.pass_through()
+        yield "page"
+
+    monkeypatch.setattr(opened, "connector", configured)
+    monkeypatch.setattr(connector, "reconcile", reconcile)
+    task = asyncio.create_task(service.reconcile_if_due(MAIL))
+    try:
+        await _within(gate.wait_for(1), "the remote inventory starting")
+        created = await _within(
+            service.document_create(
+                collection="memories", slug="adjacent", body="Adjacent inventory"
+            ),
+            "authoring during remote reconciliation",
+        )
+        assert created.indexed
+        assert gate.inside == 1
+    finally:
+        gate.open()
+        result = await _within(task, "the automatic reconciliation after its inventory")
+    assert result is not None
+
+
+async def test_explicit_reset_keeps_priority_and_names_the_blocker(
+    opened: Runtime, service: ApplicationService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested = asyncio.Event()
+    guard = opened.derived_mutation_guard
+
+    @asynccontextmanager
+    async def observed(
+        operation: str = "exclusive_maintenance", *, opportunistic: bool = False
+    ) -> AsyncGenerator[None]:
+        if operation == "reset":
+            requested.set()
+        async with guard(operation, opportunistic=opportunistic):
+            yield
+
+    monkeypatch.setattr(opened, "derived_mutation_guard", observed)
+    gate = fakes.Gate()
+    async with _background(opened, MAIL, gate), asyncio.TaskGroup() as tasks:
+        await gate.wait_for(1)
+        reset = tasks.create_task(service.reset_index())
+        try:
+            await _within(requested.wait(), "the reset asking for the barrier")
+            assert opened.derived_barrier.maintenance_pending
+            create = tasks.create_task(
+                service.document_create(
+                    collection="memories", slug="after-reset", body="after reset"
+                )
+            )
+            timing = await _active_stage(service, "document_create", "source_lease_admission")
+            assert timing.blocker == "reset"
+            assert not reset.done()
+        finally:
+            gate.open()
+        await _within(reset, "the explicit reset")
+        created = await _within(create, "authoring after reset")
+        assert created.indexed
 
 
 async def test_pending_maintenance_queues_a_write_and_the_write_then_succeeds(
@@ -462,7 +952,10 @@ async def test_a_create_does_not_count_placement_and_an_explicit_index_still_doe
 
 
 async def test_a_failed_index_still_names_the_kept_file(
-    opened: Runtime, service: ApplicationService, manicule_environment: Path
+    opened: Runtime,
+    service: ApplicationService,
+    manicule_environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ingestion = await service._backend.ingestion()  # pyright: ignore[reportPrivateUsage]
 
@@ -471,7 +964,7 @@ async def test_a_failed_index_still_names_the_kept_file(
         msg = "the index is unavailable"
         raise PolicyError(msg)
 
-    ingestion.index_path = explode
+    monkeypatch.setattr(ingestion, "index_authored_path", explode)
 
     created = await service.document_create(
         collection="memories", slug="kept", body="a file that is kept"
@@ -502,3 +995,22 @@ async def test_a_move_re_indexes_inside_the_authoring_lock(
 
     assert moved.moved.indexed
     assert held_during == [True]
+
+
+async def test_move_reclaims_its_slug_while_an_unrelated_sync_is_parked(
+    opened: Runtime, service: ApplicationService
+) -> None:
+    await service.document_create(collection="memories", slug="travels", body="a traveling memory")
+    gate = fakes.Gate()
+    async with _background(opened, MAIL, gate):
+        await gate.wait_for(1)
+        moved = await _within(
+            service.document_move(
+                slug="travels", from_collection="memories", to_collection="archive"
+            ),
+            "a move and its forced publication",
+        )
+        assert moved.moved.indexed
+        assert moved.removed is not None
+        assert moved.removed.index_removed
+        assert gate.inside == 1

@@ -8,17 +8,18 @@ touches nothing outside its own temporary directory and needs no server.
 
 Each case is run against two barriers, **legacy** (every run and every publication takes the
 single exclusive side, which is what the process had before source leases) and **leased** (the
-shipped behavior), and in three conditions:
+shipped behavior), and in four conditions:
 
 * ``idle`` — nothing else is running;
 * ``parked`` — an unrelated source is parked inside its fetch for ``--park-seconds`` and then
   released, which is a sync waiting on a server. The legacy barrier makes a write wait out the
   park; the leased one does not;
-* ``waiting`` — the same, with a maintenance task queued behind the parked source, which is the
-  documented cost: a waiting maintenance task closes admission, so a write queues behind it.
+* ``waiting`` — the same, with a required exclusive operation queued behind the parked source;
+* ``scheduled`` — the same, with a due vector sweep waiting opportunistically.
 
-``cold`` is the first write on a fresh runtime (it builds the pipeline and prepares the vector
-store); ``warm`` is every write after it. They are reported separately because a served process
+``cold`` is the first write on a fresh runtime; ``warm`` is every write after it. The contention
+cases build the pipeline before parking their sync. The idle case includes pipeline construction
+in its first write. These are reported separately because a served process
 pays the first once. Wall-clock numbers describe this machine, this embedder and this synthetic
 corpus. They show the barrier's effect and are not a latency estimate for any deployment.
 """
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 AUTHORED: Final = "authored"
 OTHER: Final = "mail"
 BARRIERS: Final = ("legacy", "leased")
-CONDITIONS: Final = ("idle", "parked", "waiting")
+CONDITIONS: Final = ("idle", "parked", "waiting", "scheduled")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,14 +128,14 @@ def _timed_waits(runtime: Any) -> None:
     for name in ("derived_source_lease", "derived_publication_guard"):
         original = getattr(runtime, name)
 
-        def wrapped(source: str, original: Any = original) -> Any:
-            return Timed(original(source))
+        def wrapped(source: str, original: Any = original, **kwargs: Any) -> Any:
+            return Timed(original(source, **kwargs))
 
         setattr(runtime, name, wrapped)
     exclusive = runtime.derived_mutation_guard
 
-    def wrapped_exclusive() -> Any:
-        return Timed(exclusive())
+    def wrapped_exclusive(*args: Any, **kwargs: Any) -> Any:
+        return Timed(exclusive(*args, **kwargs))
 
     runtime.derived_mutation_guard = wrapped_exclusive
 
@@ -202,14 +203,19 @@ async def _once(
             await runtime.pipeline()
             parked = asyncio.create_task(_park(runtime, gate, entered))
             await entered.wait()
-            if condition == "waiting":
+            if condition in {"waiting", "scheduled"}:
+                requested = asyncio.Event()
 
                 async def maintenance_task() -> None:
+                    requested.set()
+                    if condition == "scheduled":
+                        await service.sweep_vectors(opportunistic=True)
+                        return
                     async with runtime.derived_mutation_guard():
                         await release_maintenance.wait()
 
                 maintenance = asyncio.create_task(maintenance_task())
-                await asyncio.sleep(0.05)
+                await requested.wait()
 
             async def release() -> None:
                 await asyncio.sleep(park_s)

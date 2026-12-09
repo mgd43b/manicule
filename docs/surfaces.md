@@ -258,10 +258,9 @@ for reading.
 
 ## 4. The operations
 
-Forty-seven MCP tools and thirty-two CLI commands. They are not a one-to-one mapping: some
-commands group several operations, and some operations have no tool at all. Both counts are
-asserted rather than written down — `tests/app/test_surface_parity.py` reads them off the built
-server and the built command tree.
+Some CLI commands group several operations, and some operations have no MCP tool.
+`tests/app/test_surface_parity.py` checks both inventories against the built server and
+command tree.
 
 | Operation (`op`) | MCP tool | Command | Payload |
 |---|---|---|---|
@@ -275,6 +274,8 @@ server and the built command tree.
 | `document_create` | ✓ | `document create <collection> <slug>` | the file written, whether the index has it, and whether its collection was created |
 | `document_remove` | ✓ | `document remove <collection> <slug>` | which of the file and the index entry were removed |
 | `document_move` | ✓ | `document move <slug> <from> <to>` | the destination write, and the original's removal |
+| `document_authoring_status` | ✓ | — | current file and index state for a slug, including incomplete work after a timeout |
+| `authoring_admission` | ✓ | — | aggregate authoring stage timings and blocker categories in the serving process |
 | `document_list` | ✓ | `document list` | a page of documents |
 | `document_get` | ✓ | `document get` | one document, optionally its chunks |
 | `document_resolve` | ✓ | `document resolve` | one document by page id, URI or document id, with its retained bytes |
@@ -403,7 +404,7 @@ five mutating or corpus-scanning `reembed` operations, `rebuild_run`, and the `a
 and people alike — have no tool; the `auth` verbs are on the HTTP surface for an administrator
 too (§9.2). Each of them either destroys data, mints a credential, writes into the
 operator's own corpus directory, or changes what the installation *is* — and a tool an
-assistant can call unattended should not be able to do any of that. The forty-seven tools read
+assistant can call unattended should not be able to do any of that. The MCP tools read
 the corpus, write documents into it, group them, and adjust configuration. That is the whole
 surface. Five of these absences are asserted by name in `tests/app/test_surface_parity.py` —
 `collection_orphans`, `connector_sidecar`, `connector_login`, `document_reindex_stale` and
@@ -432,8 +433,7 @@ secret as a parameter, and a session cookie in a tool call is a session cookie i
 ### 4.1 What each tool says it does, and why that is not permission
 
 Every tool publishes the four hints MCP defines — `readOnlyHint`, `destructiveHint`,
-`idempotentHint`, `openWorldHint` — in `tools/list`. Twenty-six of the forty-seven say they only
-read.
+`idempotentHint`, `openWorldHint` — in `tools/list`.
 
 **They are a description, and nothing in manicule reads them back.** No tool is gated on its own
 annotation, there is no server-wide `approve` or `trusted` default, and a client that ignores the

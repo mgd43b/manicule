@@ -484,7 +484,7 @@ has a route, so there is no upload and no configuration write here either.
 
 ### The MCP server
 
-The primary interface: forty-seven tools over the same service, speaking stdio by default,
+The primary interface runs the application's MCP tools over stdio by default,
 which opens no socket at all. To let Claude Code use your index:
 
 ```bash
@@ -804,7 +804,7 @@ attends to, a scanned PDF that yielded nothing, a plugin built for another versi
 | `src/manicule/testing` | Conformance suites every implementation must pass |
 | `src/manicule/app` | The application service. All the behavior, once, for every surface |
 | `src/manicule/cli` | Thirty-two commands over that service, and nothing else |
-| `src/manicule/mcp` | Forty-seven MCP tools over that service, and nothing else |
+| `src/manicule/mcp` | MCP tools over the application service |
 | `src/manicule/api` | Twelve HTTP route groups over that service, and nothing else |
 | `src/manicule/extension` | A Chrome extension that hands this browser's Confluence session to a local manicule. No build step |
 | `src/manicule/web` | Fifteen areas of HTML — fourteen pages and the frame they render inside — plus a sign-in page. No build step, no new operation |

@@ -8,6 +8,11 @@ the same corpus agree on what they called things.
 from __future__ import annotations
 
 import hashlib
+import os
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import BinaryIO
 
 _HASH = hashlib.blake2b
 _DIGEST_BYTES = 16
@@ -26,6 +31,15 @@ def _digest(*parts: str | bytes) -> str:
 def content_hash(data: bytes | str) -> str:
     """Hash source bytes for change detection and deduplication."""
     return _digest(data)
+
+
+def file_content_hash(file: BinaryIO) -> str:
+    """Compute the same digest as `content_hash` without buffering an entire source file."""
+    digest = _HASH(digest_size=_DIGEST_BYTES)
+    digest.update(os.fstat(file.fileno()).st_size.to_bytes(8, "big"))
+    while block := file.read(128 * 1024):
+        digest.update(block)
+    return digest.hexdigest()
 
 
 def acquisition_marker_id(run_id: str, source_id: str) -> str:

@@ -43,7 +43,7 @@ from manicule.connectors.plugin import ConnectorsPlugin
 from manicule.container import Container
 from manicule.core.content import DocumentStatus
 from manicule.core.errors import ConfigError, PolicyError, UnknownEntityError
-from manicule.core.ids import document_id
+from manicule.core.ids import content_hash, document_id
 from manicule.core.organization import CollectionRule
 from manicule.ingest.pipeline import RunReport
 from manicule.mcp.server import build_server
@@ -113,6 +113,9 @@ class IndexingIngestion(FakeIngestion):
             source_id=str(path),
             title=path.stem,
             status=DocumentStatus.INDEXED,
+        )
+        document = document.model_copy(
+            update={"content_hash": content_hash(await asyncio.to_thread(path.read_bytes))}
         )
         self.store.add(document, make_chunk(document))
         return RunReport(connector=name, discovered=1, by_status={DocumentStatus.INDEXED.value: 1})
@@ -497,6 +500,28 @@ async def test_an_ingest_that_fails_keeps_the_file_and_says_so(root: Path) -> No
     assert created.document_id == document_id(WORKSPACE, SOURCE, str(written)), (
         "the id a later sync will index the kept file under has to be reportable now"
     )
+
+
+async def test_overwrite_with_a_failed_publication_does_not_report_the_old_revision(
+    root: Path,
+) -> None:
+    service = await service_for(settings_for(root))
+    initial = await service.document_create(collection=COLLECTION, slug="retry_policy", body=BODY)
+    assert initial.indexed
+    backend = service.backend
+    assert isinstance(backend, FakeBackend)
+    assert isinstance(backend.ingestion_, IndexingIngestion)
+    backend.ingestion_.fails = True
+    updated = BODY.replace("twice", "three times")
+
+    retry = await service.document_create(
+        collection=COLLECTION, slug="retry_policy", body=updated, overwrite=True
+    )
+
+    assert not retry.indexed
+    assert not retry.member
+    assert retry.detail == "the embedder declined"
+    assert await asyncio.to_thread((root / COLLECTION / "retry_policy.md").read_text) == updated
 
 
 async def test_a_kept_file_reaches_a_caller_as_a_failure_with_the_path_still_on_it(

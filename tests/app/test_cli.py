@@ -1255,18 +1255,17 @@ def _registries() -> tuple[Mapping[str, type[r.Payload]], Mapping[type[r.Payload
     that shape before. So the emptiness check lives here, where both directions of the
     invariant go through it, rather than beside them where one could skip it.
 
-    The floor is *derived* rather than written down: every MCP tool's operation is also a
-    command-line operation, so :data:`~manicule.mcp.server.TOOL_NAMES` is a lower bound that
-    nobody has to maintain — and one that fails loudly if the tables are read from the wrong
-    module.
+    The MCP inventory supplies the floor, with explicit exceptions for diagnostics tied to
+    the serving MCP process.
     """
     payloads = cli.PAYLOADS
     renderers = render.RENDERERS
 
-    missing_tools = sorted(set(TOOL_NAMES) - set(payloads))
+    mcp_only = {"authoring_admission", "document_authoring_status"}
+    missing_tools = sorted(set(TOOL_NAMES) - mcp_only - set(payloads))
     assert missing_tools == [], (
-        f"PAYLOADS is missing {missing_tools}, which are MCP tool operations. Every tool's "
-        f"operation is one the command line can run too, so this is either a table read from "
+        f"PAYLOADS is missing {missing_tools}, which are shared MCP and CLI operations, "
+        f"so this is either a table read from "
         f"the wrong place or a surface that has genuinely diverged."
     )
     missing_cli = sorted(CLI_ONLY_OPS - set(payloads))

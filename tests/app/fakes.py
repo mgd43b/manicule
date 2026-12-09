@@ -12,6 +12,7 @@ not to be asked a cross-tenant question.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1036,6 +1037,12 @@ class FakeIngestion:
     the one above gives: a payload that dropped ``changed`` would still compare equal across
     three surfaces if ``changed`` and ``unchanged`` happened to match."""
 
+    def authoring_lease(self, source: str) -> nullcontext[None]:
+        return nullcontext()
+
+    async def index_authored_path(self, path: Path, *, name: str, force: bool = False) -> RunReport:
+        return await self.index_path(path, name=name, force=force)
+
     async def index_path(
         self,
         path: Path,
@@ -1322,7 +1329,9 @@ class FakeIngestion:
     async def drain_acquisition_history(self) -> None:
         """The fake backend has no durable journal to prune."""
 
-    async def sweep_vectors(self, *, batch: int, soft_delete_grace_s: float) -> SweepResult:
+    async def sweep_vectors(
+        self, *, batch: int, soft_delete_grace_s: float, opportunistic: bool = False
+    ) -> SweepResult:
         self.vector_sweeps.append((batch, soft_delete_grace_s))
         return self.vector_sweep
 

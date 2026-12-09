@@ -11,8 +11,9 @@ document an assistant had just written and was waiting to search for. A publicat
 exclusion from *maintenance* and from *another run of its own source*; it does not need
 exclusion from a different source's fetch. This barrier says exactly that:
 
-* **Exclusive** — one holder, which waits for every source lease to drain. While one waits,
-  admission is closed, so a stream of syncs cannot starve a reset.
+* **Exclusive** — one holder, which waits for every source lease to drain. An explicit waiter
+  closes admission so a stream of syncs cannot starve a reset. Opportunistic maintenance
+  leaves the authoring slot open while an ordinary source runs, then reserves the next turn.
 * **Source lease** — one run's whole lifecycle, concurrent with other leases. There are two
   slots. One belongs to the configured authoring source and one to any other source, so an
   interactive write never queues behind a background sync of something else, and a second
@@ -24,8 +25,7 @@ exclusion from a different source's fetch. This barrier says exactly that:
 **What it does not do.** It is the process-local half only: the data directory's writer lock
 (``manicule.lock``) still excludes other processes, and the vector store's generation pin
 still fences the filesystem. It does not bound embedding, parse-pool or SQLite-writer queues,
-which a write and a background run still share, and a maintenance task that is waiting closes
-admission, so a write behind it queues behind that task's wait for running syncs.
+which a write and a background run still share.
 
 **Reentrancy is by hold, not by task.** Each acquisition pushes a :class:`_Hold` onto a context
 variable that child tasks inherit, and clears its ``active`` flag before releasing. A context
@@ -44,6 +44,7 @@ from enum import StrEnum
 from typing import Final
 
 from manicule.core.errors import ManiculeError
+from manicule.core.write_timing import current_write_operation, timed_write_stage
 
 __all__ = ["BarrierError", "DerivedBarrier"]
 
@@ -71,14 +72,15 @@ OTHER_SLOT: Final = "other"
 class _Hold:
     barrier: DerivedBarrier
     kind: _Kind
+    operation: str
     source: str | None = None
+    slot: str | None = None
     active: bool = True
     inflight: int = 0
     """Covered publications that entered under this hold and have not yet left.
 
-    A lease's slot is freed when the lease has exited *and* this is zero, so a worker that is
-    still inside a publication when the run's block exits keeps maintenance out until it is
-    done, rather than relying on every run to have joined its workers first."""
+    A hold is freed when its block has exited and this is zero, so a worker that is still
+    inside a publication keeps incompatible work out until it leaves."""
     exited: bool = False
     freed: bool = False
 
@@ -90,8 +92,8 @@ _HELD: ContextVar[tuple[_Hold, ...]] = ContextVar("manicule_derived_barrier_hold
 class _Slots:
     """Which slots are running, and who is waiting for the state to change."""
 
-    running: dict[str, bool] = field(
-        default_factory=lambda: {AUTHORING_SLOT: False, OTHER_SLOT: False}
+    running: dict[str, _Hold | None] = field(
+        default_factory=lambda: {AUTHORING_SLOT: None, OTHER_SLOT: None}
     )
     waiters: list[asyncio.Future[None]] = field(default_factory=lambda: [])
 
@@ -108,8 +110,8 @@ class DerivedBarrier:
                 honored. ``None`` makes every source share one slot.
         """
         self._authoring_source = authoring_source
-        self._exclusive = asyncio.Lock()
-        self._exclusive_demand = 0
+        self._exclusive_queue: list[_Hold] = []
+        self._opportunistic_queue: list[_Hold] = []
         self._state = _Slots()
 
     # --- introspection ----------------------------------------------------------------------
@@ -117,7 +119,7 @@ class DerivedBarrier:
     @property
     def maintenance_pending(self) -> bool:
         """Whether an exclusive holder is running or queued, so admission is closed."""
-        return self._exclusive_demand > 0
+        return bool(self._exclusive_queue)
 
     def holds(self) -> bool:
         """Whether the calling context holds this barrier in any mode.
@@ -135,8 +137,10 @@ class DerivedBarrier:
     # --- the three ways in ------------------------------------------------------------------
 
     @asynccontextmanager
-    async def exclusive(self) -> AsyncGenerator[None]:
-        """Run maintenance alone: closes admission, waits for every lease, then holds all."""
+    async def exclusive(
+        self, operation: str = "exclusive_maintenance", *, opportunistic: bool = False
+    ) -> AsyncGenerator[None]:
+        """Run maintenance alone, closing admission immediately for required work."""
         held = self._holding()
         if any(hold.kind is _Kind.EXCLUSIVE for hold in held):
             yield
@@ -148,25 +152,29 @@ class DerivedBarrier:
                 "outside a sync, not inside one"
             )
             raise BarrierError(msg)
-        hold = _Hold(self, _Kind.EXCLUSIVE)
-        # Counted before the first await, so admission closes the moment this call starts
-        # waiting for its turn and not only once it has the lock.
-        self._exclusive_demand += 1
+        hold = _Hold(self, _Kind.EXCLUSIVE, operation)
         try:
-            async with self._exclusive:
-                await self._until(lambda: not any(self._state.running.values()))
-                token = _HELD.set((*_HELD.get(), hold))
-                try:
-                    yield
-                finally:
-                    hold.active = False
-                    _HELD.reset(token)
+            with timed_write_stage(
+                "exclusive_admission", blocker=lambda: self._exclusive_blocker(hold)
+            ):
+                if opportunistic:
+                    await self._wait_for_background_boundary(hold)
+                else:
+                    self._exclusive_queue.append(hold)
+                await self._until(lambda: self._exclusive_blocker(hold) is None)
+            token = _HELD.set((*_HELD.get(), hold))
+            try:
+                yield
+            finally:
+                hold.active = False
+                _HELD.reset(token)
         finally:
-            self._exclusive_demand -= 1
-            self._wake()
+            if hold in self._exclusive_queue:
+                hold.exited = True
+                self._free(hold)
 
     @asynccontextmanager
-    async def source(self, name: str) -> AsyncGenerator[None]:
+    async def source(self, name: str, *, operation: str = "source_sync") -> AsyncGenerator[None]:
         """Run one source's whole lifecycle, alongside leases for other slots."""
         held = self._holding()
         if self._covers(held, name):
@@ -180,11 +188,12 @@ class DerivedBarrier:
             )
             raise BarrierError(msg)
         slot = self.slot_of(name)
-        hold = _Hold(self, _Kind.SOURCE, name)
-        await self._until(
-            lambda: self._exclusive_demand == 0 and not self._state.running[slot],
-            then=lambda: self._state.running.__setitem__(slot, True),
-        )
+        hold = _Hold(self, _Kind.SOURCE, current_write_operation() or operation, name, slot)
+        with timed_write_stage(
+            "source_lease_admission", blocker=lambda: self._source_blocker(slot, name)
+        ):
+            await self._until(lambda: self._source_blocker(slot, name) is None)
+            self._state.running[slot] = hold
         token = _HELD.set((*_HELD.get(), hold))
         try:
             yield
@@ -192,7 +201,7 @@ class DerivedBarrier:
             hold.active = False
             hold.exited = True
             _HELD.reset(token)
-            self._free(hold, slot)
+            self._free(hold)
 
     @asynccontextmanager
     async def publication(self, name: str) -> AsyncGenerator[None]:
@@ -207,8 +216,7 @@ class DerivedBarrier:
                 yield
             finally:
                 covering.inflight -= 1
-                if covering.kind is _Kind.SOURCE and covering.source is not None:
-                    self._free(covering, self.slot_of(covering.source))
+                self._free(covering)
             return
         if held:
             msg = (
@@ -216,13 +224,46 @@ class DerivedBarrier:
                 f"document of source {name!r}, which that hold does not cover"
             )
             raise BarrierError(msg)
-        async with self.exclusive():
+        async with self.exclusive("standalone_publication"):
             yield
 
     # --- internals --------------------------------------------------------------------------
 
     def _holding(self) -> tuple[_Hold, ...]:
         return tuple(hold for hold in _HELD.get() if hold.barrier is self and hold.active)
+
+    def _exclusive_blocker(self, requester: _Hold | None = None) -> str | None:
+        if self._exclusive_queue and self._exclusive_queue[0] is not requester:
+            return self._exclusive_queue[0].operation
+        return next((hold.operation for hold in self._state.running.values() if hold), None)
+
+    def _source_blocker(self, slot: str, source: str) -> str | None:
+        hold = self._exclusive_queue[0] if self._exclusive_queue else self._state.running[slot]
+        if hold is None and slot == OTHER_SLOT and self._opportunistic_queue:
+            hold = self._opportunistic_queue[0]
+        if hold is None:
+            # Reconfiguration can map a source to a different slot while its old run drains.
+            hold = next(
+                (held for held in self._state.running.values() if held and held.source == source),
+                None,
+            )
+        return None if hold is None else hold.operation
+
+    async def _wait_for_background_boundary(self, hold: _Hold) -> None:
+        """Reserve the next ordinary-source turn without gating authoring during its current run."""
+        self._opportunistic_queue.append(hold)
+        try:
+            await self._until(
+                lambda: (
+                    self._opportunistic_queue[0] is hold
+                    and not self._exclusive_queue
+                    and self._state.running[OTHER_SLOT] is None
+                )
+            )
+            self._exclusive_queue.append(hold)
+        finally:
+            self._opportunistic_queue.remove(hold)
+            self._wake()
 
     @staticmethod
     def _covering(held: tuple[_Hold, ...], source: str) -> _Hold | None:
@@ -236,11 +277,14 @@ class DerivedBarrier:
     def _covers(self, held: tuple[_Hold, ...], source: str) -> bool:
         return self._covering(held, source) is not None
 
-    def _free(self, hold: _Hold, slot: str) -> None:
-        """Free ``slot`` once its lease has exited and no publication entered under it remains."""
+    def _free(self, hold: _Hold) -> None:
+        """Release the original slot when the hold and all its publications have exited."""
         if hold.exited and hold.inflight == 0 and not hold.freed:
             hold.freed = True
-            self._state.running[slot] = False
+            if hold.slot is None:
+                self._exclusive_queue.remove(hold)
+            else:
+                self._state.running[hold.slot] = None
             self._wake()
 
     @staticmethod
@@ -250,12 +294,10 @@ class DerivedBarrier:
             for hold in held
         )
 
-    async def _until(
-        self, ready: Callable[[], bool], *, then: Callable[[], object] | None = None
-    ) -> None:
-        """Wait until ``ready``, and run ``then`` in the same step that observed it.
+    async def _until(self, ready: Callable[[], bool]) -> None:
+        """Wait until ``ready`` and return in the same step that observed it.
 
-        The check and the action share one synchronous stretch, which is what makes taking a
+        The check and the caller's next synchronous action share one stretch, making taking a
         slot atomic without a lock. Every state change calls :meth:`_wake`, so a waiter cannot
         sleep through the change it was waiting for, and a canceled waiter only withdraws its
         own future.
@@ -269,8 +311,6 @@ class DerivedBarrier:
             finally:
                 if future in self._state.waiters:
                     self._state.waiters.remove(future)
-        if then is not None:
-            then()
 
     def _wake(self) -> None:
         for future in tuple(self._state.waiters):

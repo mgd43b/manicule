@@ -23,6 +23,8 @@ from manicule.storage.legacy_snapshots import LegacySnapshotMigration, legacy_sn
 from tests.storage_helpers import make_document
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
 
@@ -131,18 +133,33 @@ async def test_the_migration_does_not_hold_the_exclusive_derived_guard(
     manicule_environment: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Held for hours it would stop every sync and publication; the source lease is the fence."""
-    seen: list[object] = []
-
-    async def observe(*_args: object, lease: object = None, **_kwargs: object) -> object:
-        seen.append(lease)
-        return LegacySnapshotMigration()
-
-    monkeypatch.setattr(legacy_snapshots, "migrate_legacy_snapshots", observe)
     async with Runtime.open(data_dir=manicule_environment / "data") as runtime:
+        leases: list[tuple[str, str]] = []
+        source_lease = runtime.derived_source_lease
+
+        def traced(
+            source: str, *, operation: str = "source_sync"
+        ) -> AbstractAsyncContextManager[None]:
+            leases.append((source, operation))
+            return source_lease(source, operation=operation)
+
+        async def observe(
+            *_args: object,
+            lease: Callable[[str], AbstractAsyncContextManager[None]],
+            **_kwargs: object,
+        ) -> LegacySnapshotMigration:
+            assert not runtime.derived_barrier.holds()
+            async with lease("wiki"):
+                assert runtime.derived_barrier.holds()
+                assert not runtime.derived_barrier.maintenance_pending
+            return LegacySnapshotMigration()
+
+        monkeypatch.setattr(runtime, "derived_source_lease", traced)
+        monkeypatch.setattr(legacy_snapshots, "migrate_legacy_snapshots", observe)
         ingestion = await runtime.ingestion()
         await ingestion.migrate_legacy_snapshots()
 
-        assert seen == [runtime.derived_source_lease]
+        assert leases == [("wiki", "legacy_snapshot_migration")]
 
 
 async def test_a_reader_never_runs_the_migration(
