@@ -65,6 +65,7 @@ __all__ = [
     "FullInventoryAuthority",
     "GitDocsConfig",
     "GitSiteConfig",
+    "GitSitePreparation",
     "GmailConfig",
     "MboxConfig",
     "TriliumConfig",
@@ -142,28 +143,137 @@ GMAIL_RAW_MESSAGE_UNITS = 60
 """What one ``messages.get?format=raw`` costs. A budget below it could never fetch a message."""
 
 
-class GitSiteConfig(BaseModel):
-    """One public website whose page inputs live in a local Git repository."""
+class _GitSourceConfig(BaseModel):
+    """Local paths and noninteractive HTTPS fetch settings shared by both Git sources."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # ``hide_input_in_errors``: pydantic otherwise prints the rejected value, and the value
+    # rejected for carrying a credential is the credential.
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    repository: str = Field(min_length=1, max_length=4_096)
-    revision: str = Field(default="HEAD", min_length=1, max_length=1_024)
-    content_root: str = Field(default=".", min_length=1, max_length=4_096)
-    base_url: str = Field(min_length=1, max_length=4_096)
-    include: tuple[str, ...] = Field(
-        default=("**/*.md", "**/*.mdx", "**/*.html"), min_length=1, max_length=256
+    repository: str = Field(
+        min_length=1,
+        max_length=4_096,
+        description="An https address (mirrored and fetched before each sync) or a path to a "
+        "local repository (read as it is). Credentials do not go here: see token_env.",
     )
-    exclude: tuple[str, ...] = Field(default=("**/_partials/**", "**/drafts/**"), max_length=256)
-    route_manifest: str | None = Field(default=None, min_length=1, max_length=4_096)
-    max_bytes: int | None = Field(default=None, ge=1)
+    revision: str = Field(
+        default="HEAD",
+        min_length=1,
+        max_length=1_024,
+        description="The branch, tag or commit to index. Resolved to one commit at the start of "
+        "every sync, so a push is seen at the next one and a sync never reads half of two.",
+    )
+    token_env: str | None = Field(
+        default=None,
+        description="The name of the environment variable holding a token that can read a "
+        "private https repository. The token is never written to configuration, to the "
+        "repository's own config or to a command line.",
+    )
+    username: str = Field(
+        default="x-access-token",
+        min_length=1,
+        max_length=255,
+        description="The user name sent with the token. GitHub accepts any; GitLab and Gitea "
+        "ignore it for a personal access token.",
+    )
+    fetch_timeout_s: float = Field(
+        default=300.0,
+        gt=0,
+        le=3_600,
+        description="Longest one fetch from the remote may take. Meaningless for a local path.",
+    )
 
     @field_validator("repository", "revision")
     @classmethod
     def _one_argument(cls, value: str) -> str:
         if value != value.strip() or "\0" in value or "\n" in value:
-            raise ValueError("Git repository and revision must each be one command argument")
+            raise ValueError("repository and revision must each be one unpadded command argument")
         return value
+
+    @field_validator("repository")
+    @classmethod
+    def _repository(cls, value: str) -> str:
+        return normalize_remote_url(value) if is_remote(value) else value
+
+    @field_validator("token_env")
+    @classmethod
+    def _token_env(cls, value: str | None) -> str | None:
+        if value is not None and not _ENV_NAME.fullmatch(value):
+            raise ValueError(
+                "token_env names an environment variable, not a token: letters, digits and "
+                "underscores only. Put the token itself in that variable"
+            )
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def _username(cls, value: str) -> str:
+        if ":" in value or not value.isprintable() or value != value.strip():
+            raise ValueError("username must be printable, unpadded and contain no ':'")
+        return value
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        remote = is_remote(self.repository)
+        if remote:
+            require_fetchable_revision(self.revision)
+        elif self.token_env is not None:
+            raise ValueError(
+                "token_env applies only to an https repository; a local path is read with the "
+                "permissions of this process"
+            )
+        return self
+
+
+_BuildVariable = Literal["PATH", "LANG", "LC_ALL", "TZ", "SOURCE_DATE_EPOCH"]
+_SITE_INCLUDE = ("**/*.md", "**/*.mdx", "**/*.html")
+_SITE_EXCLUDE = ("**/_partials/**", "**/drafts/**")
+
+
+class GitSitePreparation(BaseModel):
+    """Operator-owned build invocation. Only literal, non-secret environment values."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    argv: tuple[str, ...] = Field(min_length=1, max_length=256)
+    timeout_s: float = Field(default=300, gt=0, le=3600)
+    env: dict[_BuildVariable, str] = Field(default_factory=dict[_BuildVariable, str])
+    max_output_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+
+    @field_validator("argv")
+    @classmethod
+    def _command(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value[0].startswith("/") or any("\0" in arg for arg in value):
+            raise ValueError(
+                "prepare.argv must start with an absolute executable path and contain no NUL"
+            )
+        return value
+
+
+class GitSiteConfig(_GitSourceConfig):
+    """One public website backed by a pinned Git commit."""
+
+    prepare: GitSitePreparation | None = None
+    credential_helper: str | None = Field(default=None, pattern=r"^/[a-zA-Z0-9_./+-]+$")
+    content_root: str = Field(default=".", min_length=1, max_length=4_096)
+    base_url: str = Field(min_length=1, max_length=4_096)
+    include: tuple[str, ...] = Field(default=_SITE_INCLUDE, min_length=1, max_length=256)
+    exclude: tuple[str, ...] = Field(default=_SITE_EXCLUDE, max_length=256)
+    route_manifest: str | None = Field(default=None, min_length=1, max_length=4_096)
+    max_bytes: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _site_options(self) -> Self:
+        if self.credential_helper and (not is_remote(self.repository) or self.token_env):
+            raise ValueError("credential_helper requires an https repository without token_env")
+        if self.prepare and (
+            self.route_manifest
+            or self.content_root != "."
+            or self.include != _SITE_INCLUDE
+            or self.exclude != _SITE_EXCLUDE
+        ):
+            raise ValueError("prepare cannot use route_manifest, content_root or page globs")
+        return self
 
     @field_validator("content_root")
     @classmethod
@@ -186,11 +296,14 @@ class GitSiteConfig(BaseModel):
         return None if value is None else normalize_repository_path(value)
 
     def scope_fingerprint(self, source_scope: str) -> str:
+        excluded = {"token_env", "username", "fetch_timeout_s", "credential_helper"}
+        if self.prepare is None:
+            excluded.add("prepare")  # Preserve existing scope fingerprints.
         material = json.dumps(
             {
                 "source_scope": source_scope,
                 "route_policy": "git-site-v1",
-                **self.model_dump(mode="json"),
+                **self.model_dump(mode="json", exclude=excluded),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -224,7 +337,7 @@ file in a large repository is not a reason for every document in it to go stale.
 """
 
 
-class GitDocsConfig(BaseModel):
+class GitDocsConfig(_GitSourceConfig):
     """The documents in one Git repository, and nothing else.
 
     A repository is mostly code, and code is not what this reads: only paths admitted by
@@ -234,23 +347,6 @@ class GitDocsConfig(BaseModel):
     keeps current.
     """
 
-    # ``hide_input_in_errors``: pydantic otherwise prints the rejected value, and the value
-    # rejected for carrying a credential is the credential.
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
-    repository: str = Field(
-        min_length=1,
-        max_length=4_096,
-        description="An https address (mirrored and fetched before each sync) or a path to a "
-        "local repository (read as it is). Credentials do not go here: see token_env.",
-    )
-    revision: str = Field(
-        default="HEAD",
-        min_length=1,
-        max_length=1_024,
-        description="The branch, tag or commit to index. Resolved to one commit at the start of "
-        "every sync, so a push is seen at the next one and a sync never reads half of two.",
-    )
     content_root: str = Field(
         default=".",
         min_length=1,
@@ -277,19 +373,6 @@ class GitDocsConfig(BaseModel):
         "(a PRD, a story, an epic's retrospective). 'auto' recognizes either layout where it "
         "finds one; it never changes what is indexed, only what is known about it.",
     )
-    token_env: str | None = Field(
-        default=None,
-        description="The name of the environment variable holding a token that can read a "
-        "private https repository. The token is never written to configuration, to the "
-        "repository's own config or to a command line.",
-    )
-    username: str = Field(
-        default="x-access-token",
-        min_length=1,
-        max_length=255,
-        description="The user name sent with the token. GitHub accepts any; GitLab and Gitea "
-        "ignore it for a personal access token.",
-    )
     blob_url: str | None = Field(
         default=None,
         max_length=4_096,
@@ -303,24 +386,6 @@ class GitDocsConfig(BaseModel):
         ge=1,
         description="Largest document read. A larger one is skipped and counted.",
     )
-    fetch_timeout_s: float = Field(
-        default=300.0,
-        gt=0,
-        le=3_600,
-        description="Longest one fetch from the remote may take. Meaningless for a local path.",
-    )
-
-    @field_validator("repository", "revision")
-    @classmethod
-    def _one_argument(cls, value: str) -> str:
-        if value != value.strip() or "\0" in value or "\n" in value:
-            raise ValueError("repository and revision must each be one unpadded command argument")
-        return value
-
-    @field_validator("repository")
-    @classmethod
-    def _repository(cls, value: str) -> str:
-        return normalize_remote_url(value) if is_remote(value) else value
 
     @field_validator("content_root")
     @classmethod
@@ -331,23 +396,6 @@ class GitDocsConfig(BaseModel):
     @classmethod
     def _patterns(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(globs.path_glob(value) for value in values))
-
-    @field_validator("token_env")
-    @classmethod
-    def _token_env(cls, value: str | None) -> str | None:
-        if value is not None and not _ENV_NAME.fullmatch(value):
-            raise ValueError(
-                "token_env names an environment variable, not a token: letters, digits and "
-                "underscores only. Put the token itself in that variable"
-            )
-        return value
-
-    @field_validator("username")
-    @classmethod
-    def _username(cls, value: str) -> str:
-        if ":" in value or not value.isprintable() or value != value.strip():
-            raise ValueError("username must be printable, unpadded and contain no ':'")
-        return value
 
     @field_validator("blob_url")
     @classmethod
@@ -369,18 +417,6 @@ class GitDocsConfig(BaseModel):
         if parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise ValueError("blob_url must carry no credentials and no fragment")
         return value
-
-    @model_validator(mode="after")
-    def _consistent(self) -> Self:
-        remote = is_remote(self.repository)
-        if remote:
-            require_fetchable_revision(self.revision)
-        elif self.token_env is not None:
-            raise ValueError(
-                "token_env applies only to an https repository; a local path is read with the "
-                "permissions of this process"
-            )
-        return self
 
     def scope_fingerprint(self, source_scope: str) -> str:
         """What a change to makes the documents this source holds a different set.

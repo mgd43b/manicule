@@ -430,8 +430,10 @@ def hardened_git_environment() -> dict[str, str]:
     which fetches from a network, cannot drift into two sets of rules.
     """
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.pop("SSH_ASKPASS", None)
     environment.update(
         {
+            "GCM_INTERACTIVE": "never",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_CONFIG_NOSYSTEM": "1",

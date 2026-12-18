@@ -1673,6 +1673,8 @@ class _Ingestion:
         session surfaces, and a pass that cannot authenticate should not queue behind a sync
         to say so.
         """
+        from manicule.core.sources import sync_scope  # noqa: PLC0415
+        from manicule.ingest.ports import AcquisitionStore  # noqa: PLC0415
         from manicule.ingest.reconcile import (  # noqa: PLC0415
             Reconciliation,
             standing,
@@ -1689,6 +1691,19 @@ class _Ingestion:
                 "reconciliation", opportunistic=eligible is not None
             )
         async with guard:
+            # Offline derivation released its lease before this pass acquired the guard.
+            # Never diff a newer publication against the previous snapshot's membership.
+            scope = sync_scope.get()
+            if scope is not None and scope.recovered_snapshot_id is not None:
+                if not isinstance(store, AcquisitionStore):
+                    return Reconciliation(connector=connector, skipped=True)
+                latest = await store.latest_promoted_snapshot(connector, None)
+                if (
+                    latest is None
+                    or latest.id != scope.recovered_snapshot_id
+                    or await store.latest_unsettled_acquisition_run(connector) is not None
+                ):
+                    return Reconciliation(connector=connector, skipped=True)
             if eligible is not None:
                 # Asked here, under the guard, and not before queuing for it: see the port.
                 state = standing(

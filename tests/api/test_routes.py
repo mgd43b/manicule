@@ -291,6 +291,16 @@ def test_a_closed_request_body_rejects_an_unknown_field() -> None:
     assert body["error"]["type"] == "RequestValidationError"
 
 
+def test_sync_cannot_supply_a_preparation_command() -> None:
+    backend, _ = backend_with_a_document()
+    with client_for(backend) as client:
+        response = client.post(
+            "/api/v1/admin/connectors/manual/sync", json={"prepare": {"argv": ["/bin/echo"]}}
+        )
+    assert response.status_code == UNPROCESSABLE
+    assert envelope(response)["error"]["type"] == "RequestValidationError"
+
+
 def test_a_missing_required_parameter_is_also_the_ordinary_envelope() -> None:
     """The other half of the same property: a query parameter, not a body."""
     backend, _ = backend_with_a_document()

@@ -1714,6 +1714,27 @@ class AcquisitionJournalMixin(WorkspaceScoped):
             ).scalar_one_or_none()
             return None if row is None else await _run_with_current_omissions(session, row)
 
+    @staticmethod
+    async def _retire_unpromoted_inventory(
+        session: AsyncSession, row: models.AcquisitionRun
+    ) -> None:
+        """Release journal and blob reservations in the same transaction that fences the run."""
+        references = await _blob_backlog_references(
+            session,
+            models.AcquisitionRecord.run_id == row.id,
+            models.AcquisitionRecord.state.in_(_BLOB_BACKLOG_STATES),
+        )
+        await _release_blob_backlog_pins(session, references)
+        row.state = AcquisitionRunState.SETTLED
+
+    def _has_live_owner(self, row: models.AcquisitionRun, now: datetime) -> bool:
+        if row.lease_owner is None or (
+            row.lease_expires_at is not None and row.lease_expires_at <= now
+        ):
+            return False
+        key = _lease_key(self, row.id, row.lease_owner, row.lease_generation)
+        return key not in _engine_writer_state(self).abandoned_leases
+
     @translate_storage_capacity_errors
     async def claim_or_create_acquisition_run(
         self,
@@ -1725,6 +1746,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
         scope_fingerprint: str = "",
         full_inventory_authority: str = "",
         enumerates_full_inventory: bool = False,
+        restart_unpromoted_inventory: bool = False,
         promotion_policy: SnapshotPromotionPolicy = SnapshotPromotionPolicy.REQUIRE_COMPLETE,
         now: datetime,
         expires_at: datetime,
@@ -1817,6 +1839,17 @@ class AcquisitionJournalMixin(WorkspaceScoped):
             # same base watermark. Leaving it active would preserve the duplicate-run race this
             # API exists to reconcile on upgraded databases.
             row = safe[0] if safe else None
+            leased = row is not None and self._has_live_owner(row, now)
+            # Only an unpromoted, unleased inventory may be replaced on restart.
+            # Promoted snapshots are self-contained and must still resume offline.
+            if (
+                restart_unpromoted_inventory
+                and row is not None
+                and row.promoted_at is None
+                and not leased
+            ):
+                await self._retire_unpromoted_inventory(session, row)
+                row = None
             superseded = [candidate for candidate in candidates if candidate is not row]
             predecessor = next(
                 (
@@ -1877,16 +1910,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 return _run(row)
             for obsolete in superseded:
                 obsolete.superseded_by = row.id
-            abandoned = (
-                row.lease_owner is not None
-                and _lease_key(self, row.id, row.lease_owner, row.lease_generation)
-                in _engine_writer_state(self).abandoned_leases
-            )
-            if (
-                row.lease_owner is not None
-                and (row.lease_expires_at is None or row.lease_expires_at > now)
-                and not abandoned
-            ):
+            if leased:
                 return None
             row.lease_owner = owner
             row.lease_generation += 1

@@ -670,11 +670,16 @@ content_root = "docs"
 base_url = "https://docs.example.com/"
 ```
 
-Each sync resolves one commit, inventories only committed page blobs, and keeps using that commit
-even if `HEAD` moves before fetching finishes. Markdown, MDX and HTML routes are inferred from
-their paths by default; sites with custom permalinks can commit an authoritative route manifest.
-See [`docs/connectors/web-crawler.md`](docs/connectors/web-crawler.md) for the manifest format,
-include/exclude rules and the operational tradeoff of disabled source-byte retention.
+Each sync pins one commit even if `HEAD` moves during the run. By default Manicule reads committed
+Markdown, MDX and HTML pages and infers directory routes. A committed v1 manifest can opt a page
+into an exact file URL with `"route": "/guide/topic.htm", "exact": true`.
+
+For a site whose generator decides what gets published, an operator can configure
+[`git-site` preparation](docs/connectors/web-crawler.md#preparing-a-rendered-site) to build that
+commit and index only the declared HTML, including its published heading IDs. Both modes support
+local repositories and noninteractive HTTPS fetches. Use a sandboxed runner for untrusted sources.
+The [connector guide](docs/connectors/web-crawler.md) covers route manifests, path filters and
+the tradeoffs of disabling source-byte retention.
 
 A repository whose *documents* are wanted and whose code is not — a handbook, a set of design docs,
 the output of a planning tool such as BMAD — needs no site and no checkout. `git-docs` reads only the

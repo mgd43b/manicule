@@ -539,6 +539,10 @@ is a feature list entry, not a feature.
   `message/rfc822` or `application/vnd.ms-outlook` document refuses an unauthenticated server
   too, whichever connector indexed it. Outlook PST has no reader: the documented recipe
   converts with `readpst` outside manicule. `docs/connectors/mbox.md`.
+- `connectors.<name>` with `type = "git-site"` indexes one pinned local or HTTPS Git revision.
+  Committed pages default to directory routes. A v1 manifest can preserve an exact file route
+  per page. An optional operator-configured build supplies a validated inventory of rendered
+  HTML with stable IDs, exact routes and published anchors. [Connector guide](docs/connectors/web-crawler.md).
 - `connectors.<name>` with `type = "git-docs"` — the Markdown and text in a Git repository, and
   nothing else: only paths `include` admits and `exclude` does not are listed or read, so a large
   source tree costs one directory listing. An `https` repository is mirrored (bare, tip only) into the

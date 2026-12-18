@@ -138,6 +138,7 @@ from manicule.core.retrieval import (
     SupportsGeneration,
 )
 from manicule.core.source_lifecycle import LifecycleOutcome, LifecyclePlan
+from manicule.core.sources import SyncScope, sync_scope
 from manicule.core.version import CORE_VERSION
 from manicule.core.write_timing import WriteTimings, timed_write_stage
 from manicule.ingest.knowledge import check as check_knowledge
@@ -2045,26 +2046,29 @@ class ApplicationService:
         retain_source_bytes = configured.retain_source_bytes
         if retain_source_bytes is None:
             retain_source_bytes = self.settings.storage.retain_source_bytes
-        report = await ingestion.sync(
-            name,
-            limit=limit,
-            watching=watching,
-            acquire_only=acquire_only,
-            retain_source_bytes=retain_source_bytes,
-        )
-        payload = _with_placement(
-            _ingest_payload(report, started), await self._placement(report.connector)
-        )
-        if limit is not None or acquire_only or not _walked_whole_source(report):
-            return payload
-        # After every full sync (`docs/ingest.md` §11). Only a walk that began from no cursor
-        # and finished, with everything it accepted landed: a bounded or incomplete run holds a
-        # prefix, and a prefix is exactly what reconciliation must never be handed. Reported on
-        # the sync's own payload instead of failing it, because the sync succeeded.
-        followed = await self._reconcile_after_sync(name)
-        if followed is None:
-            return payload
-        return payload.model_copy(update={"reconciliation": followed})
+        # Discovery runs in a child task. Give it and the following reconciliation
+        # one identity so a pinned source can reuse exactly the inventory it published.
+        with sync_scope.set(SyncScope()):
+            report = await ingestion.sync(
+                name,
+                limit=limit,
+                watching=watching,
+                acquire_only=acquire_only,
+                retain_source_bytes=retain_source_bytes,
+            )
+            payload = _with_placement(
+                _ingest_payload(report, started), await self._placement(report.connector)
+            )
+            if limit is not None or acquire_only or not _walked_whole_source(report):
+                return payload
+            # After every full sync (`docs/ingest.md` §11). Only a walk that began from no cursor
+            # and finished, with everything it accepted landed: a bounded or incomplete run holds a
+            # prefix, and a prefix is exactly what reconciliation must never be handed. Reported on
+            # the sync's own payload instead of failing it, because the sync succeeded.
+            followed = await self._reconcile_after_sync(name)
+            if followed is None:
+                return payload
+            return payload.model_copy(update={"reconciliation": followed})
 
     def reconcile_interval_s(self, name: str) -> float:
         """Seconds between deletion-detection passes for one connector.
@@ -11464,6 +11468,8 @@ def _public_enumeration_failure_code(value: str) -> r.EnumerationFailureCode:
         return "cursor_expired"
     if value == "authentication":
         return "authentication"
+    if value == "needs_auth":
+        return "needs_auth"
     return ""
 
 

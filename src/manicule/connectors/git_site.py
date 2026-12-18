@@ -1,4 +1,4 @@
-"""A website connector over page blobs in one pinned local Git commit."""
+"""A website connector over page blobs or rendered output of one pinned Git commit."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,6 +14,8 @@ from pathlib import Path, PurePosixPath
 
 from manicule.connectors import globs
 from manicule.connectors.config import GitSiteConfig
+from manicule.connectors.errors import GitNeedsAuthError
+from manicule.connectors.git_mirror import GitAuthenticationError, GitMirror
 from manicule.connectors.git_reader import (
     GitBlobTooLargeError,
     GitSourceError,
@@ -20,6 +23,8 @@ from manicule.connectors.git_reader import (
     PinnedGitReader,
     path_below,
 )
+from manicule.connectors.git_remote import is_remote, mirror_directory
+from manicule.connectors.git_site_prepare import prepare_site
 from manicule.connectors.site_routes import (
     MAX_MANIFEST_BYTES,
     SiteRouteRecord,
@@ -29,13 +34,14 @@ from manicule.connectors.site_routes import (
     records_from_manifest,
 )
 from manicule.core.content import RawDocument
+from manicule.core.errors import ConfigError
 from manicule.core.provenance import (
     PROVENANCE_KEY,
     LocalSnapshot,
     Provenance,
     SourceMetadata,
 )
-from manicule.core.sources import DiscoveredDoc, DocRef, SourceId, Watermark
+from manicule.core.sources import DiscoveredDoc, DocRef, SourceId, Watermark, sync_scope
 
 __all__ = ["GitSiteConnector"]
 
@@ -51,7 +57,9 @@ _VERSION_TOKEN = "version_token"  # noqa: S105 - a change token, not a credentia
 @dataclass(frozen=True, slots=True)
 class _Page:
     record: SiteRouteRecord
-    entry: GitTreeEntry
+    object_id: str
+    size: int | None
+    content: bytes | None
     uri: str
     media_type: str
     version_token: str
@@ -73,13 +81,15 @@ def _media_type(record: SiteRouteRecord) -> str:
         ".md": "text/markdown",
         ".mdx": "text/mdx",
         ".html": "text/html",
+        ".htm": "text/html",
     }.get(PurePosixPath(record.source).suffix.lower(), "application/octet-stream")
 
 
-def _token(entry: GitTreeEntry, record: SiteRouteRecord) -> str:
+def _token(object_id: str, record: SiteRouteRecord, uri: str) -> str:
     material = json.dumps(
         {
-            "blob": entry.object_id,
+            "blob": object_id,
+            **({"uri": uri} if record.exact else {}),
             "profile": _PROFILE,
             "route": record.digest,
         },
@@ -90,9 +100,12 @@ def _token(entry: GitTreeEntry, record: SiteRouteRecord) -> str:
 
 
 class GitSiteConnector:
-    """Index public pages directly from Git objects without copying their source bytes."""
+    """Index the public pages of one commit, with an optional operator-run build."""
 
     full_inventory_authority = "direct_current_content"
+
+    restart_unpromoted_inventory = True
+    """Unpromoted refs depend on a process-local inventory. Rebuild before replay."""
 
     enumerates_full_inventory = True
     """Discovery walks the whole scope on every run, so every manifest is a full inventory.
@@ -105,14 +118,23 @@ class GitSiteConnector:
     already holds (`docs/ingest.md` §10.4).
     """
 
-    def __init__(self, config: GitSiteConfig, *, name: str = "git-site") -> None:
+    def __init__(
+        self, config: GitSiteConfig, *, name: str = "git-site", mirror_root: Path | None = None
+    ) -> None:
         self.name = name
         self._config = config
-        self._repository = Path(config.repository).expanduser()
+        self._remote = is_remote(config.repository)
+        if self._remote:
+            if mirror_root is None:
+                raise ConfigError("an https repository needs a directory to mirror into")
+            self._repository = mirror_directory(mirror_root, config.repository)
+        else:
+            self._repository = Path(config.repository).expanduser()
         self._lock = asyncio.Lock()
         self._prepared: _Inventory | None = None
         self._current: _Inventory | None = None
-        self._completed: _Inventory | None = None
+        self._completed_scope: object | None = None
+        self._completed: Watermark | None = None
         self._inventories: dict[str, _Inventory] = {}
         self._run_inventory: contextvars.ContextVar[_Inventory | None] = contextvars.ContextVar(
             f"git-site-inventory-{id(self)}", default=None
@@ -124,7 +146,8 @@ class GitSiteConnector:
             repository = self._repository.resolve(strict=False)
         except OSError:
             repository = self._repository.absolute()
-        material = f"{repository}\0{self._config.content_root}".encode()
+        location = self._config.repository if self._remote else repository
+        material = f"{location}\0{self._config.content_root}".encode()
         return f"git-site:{hashlib.blake2b(material, digest_size=20).hexdigest()}"
 
     @property
@@ -137,10 +160,12 @@ class GitSiteConnector:
 
     @property
     def watermark(self) -> Watermark | None:
-        return None if self._completed is None else self._completed.watermark
+        return self._completed
 
     async def setup(self) -> None:
-        """Validate the repository and prepare the first atomic inventory."""
+        """Keep network and build failures inside discovery, where sync can report them."""
+        if self._remote or self._config.prepare:
+            return
         async with self._lock:
             if self._prepared is None and self._current is None:
                 self._prepared = await self._pin_inventory()
@@ -162,31 +187,97 @@ class GitSiteConnector:
                 self._prepared = None
             else:
                 inventory = await self._pin_inventory()
+            if self._current is not None:
+                await self._current.reader.aclose()
+            if self._config.prepare:
+                # Never grow a history of rendered bodies in a long-lived server.
+                self._inventories.clear()
+            self._inventories[inventory.commit] = inventory
             self._current = inventory
-            self._run_inventory.set(inventory)
-            for previous in self._inventories.values():
-                if previous.reader is not inventory.reader:
-                    # Closing only the process is safe: a later fetch for an already-issued
-                    # reference reopens it against the same immutable commit and object id.
-                    await previous.reader.aclose()
+            self._completed_scope = None
             return inventory
 
-    async def _pin_inventory(self) -> _Inventory:
-        reader = PinnedGitReader(
+    async def _reader(self) -> PinnedGitReader:
+        revision = self._config.revision
+        if self._remote:
+            token = None
+            if self._config.token_env:
+                token = os.getenv(self._config.token_env, "").strip()
+                if not token:
+                    raise GitNeedsAuthError("the configured Git token is unavailable")
+            mirror = GitMirror(
+                self._config.repository,
+                self._repository,
+                token=token,
+                username=self._config.username,
+                timeout_s=self._config.fetch_timeout_s,
+                credential_helper=self._config.credential_helper,
+            )
+            try:
+                revision = await mirror.refresh(revision)
+            except GitAuthenticationError as exc:
+                raise GitNeedsAuthError(str(exc)) from exc
+        # A page ceiling must not truncate the routing manifest or the build inputs.
+        page_limit = None if self._config.prepare else self._config.max_bytes
+        return PinnedGitReader(
             self._repository,
-            revision=self._config.revision,
-            max_blob_bytes=self._config.max_bytes or 256 * 1024 * 1024,
+            revision=revision,
+            max_blob_bytes=max(MAX_MANIFEST_BYTES, page_limit or 256 * 1024 * 1024),
         )
+
+    async def _pin_inventory(self) -> _Inventory:
+        reader = await self._reader()
         try:
             entries = await reader.setup(content_root=self._config.content_root)
-            return await self._build_inventory(reader, entries)
+            if self._config.prepare:
+                rendered = await prepare_site(
+                    self._config.prepare, reader, max_bytes=self._config.max_bytes
+                )
+                pages = tuple(
+                    self._page(page.record, page.digest, len(page.content), page.content)
+                    for page in rendered
+                )
+            else:
+                pages = await self._git_pages(reader, entries)
+            return _Inventory(
+                commit=reader.commit,
+                reader=reader,
+                pages=pages,
+                by_identity={page.record.identity: page for page in pages},
+                watermark=Watermark(
+                    value=reader.commit,
+                    observed_at=datetime.now(UTC),
+                    metadata={
+                        "full_inventory_authority": self.full_inventory_authority,
+                        "route_policy": _PROFILE,
+                    },
+                ),
+            )
         except BaseException:
             await asyncio.shield(reader.aclose())
             raise
 
-    async def _build_inventory(
+    def _page(
+        self,
+        record: SiteRouteRecord,
+        object_id: str,
+        size: int | None,
+        content: bytes | None = None,
+    ) -> _Page:
+        uri = canonical_site_url(self._config.base_url, record.route, exact=record.exact)
+        return _Page(
+            record=record,
+            object_id=object_id,
+            size=size,
+            content=content,
+            uri=uri,
+            media_type="text/html" if content is not None else _media_type(record),
+            version_token=_token(object_id, record, uri),
+        )
+
+    async def _git_pages(
         self, reader: PinnedGitReader, entries: tuple[GitTreeEntry, ...]
-    ) -> _Inventory:
+    ) -> tuple[_Page, ...]:
         """Validate all route facts atomically before making an inventory visible."""
         ordinary = tuple(entry for entry in entries if entry.ordinary_blob)
         admitted = tuple(
@@ -227,40 +318,15 @@ class GitSiteConnector:
             )
 
         by_path = {entry.path: entry for entry in admitted}
-        pages = tuple(
-            _Page(
-                record=record,
-                entry=by_path[record.source],
-                uri=canonical_site_url(self._config.base_url, record.route),
-                media_type=_media_type(record),
-                version_token=_token(by_path[record.source], record),
-            )
+        return tuple(
+            self._page(record, by_path[record.source].object_id, by_path[record.source].size)
             for record in records
         )
-        inventory = _Inventory(
-            commit=reader.commit,
-            reader=reader,
-            pages=pages,
-            by_identity={page.record.identity: page for page in pages},
-            watermark=Watermark(
-                value=reader.commit,
-                observed_at=datetime.now(UTC),
-                metadata={
-                    "full_inventory_authority": self.full_inventory_authority,
-                    "route_policy": _PROFILE,
-                },
-            ),
-        )
-        existing = self._inventories.get(inventory.commit)
-        if existing is not None:
-            await reader.aclose()
-            return existing
-        self._inventories[inventory.commit] = inventory
-        return inventory
 
     async def discover(self, watermark: Watermark | None) -> AsyncIterator[DiscoveredDoc]:
         """Yield a body-free inventory from exactly one resolved commit."""
-        del watermark  # A local tree is cheap to enumerate; tokens make unchanged bodies free.
+        del watermark  # Full inventories use per-page tokens to skip unchanged documents.
+        self._run_inventory.set(None)
         inventory = await self._inventory_for_discovery()
         for page in inventory.pages:
             yield DiscoveredDoc(
@@ -269,8 +335,8 @@ class GitSiteConnector:
                     uri=page.uri,
                     metadata={
                         _COMMIT: inventory.commit,
-                        _OBJECT_ID: page.entry.object_id,
-                        _PATH: page.entry.path,
+                        _OBJECT_ID: page.object_id,
+                        _PATH: page.record.source,
                         _ROUTE_DIGEST: page.record.digest,
                         _MEDIA_TYPE: page.media_type,
                     },
@@ -278,13 +344,15 @@ class GitSiteConnector:
                 version_token=page.version_token,
                 title=page.record.title or PurePosixPath(page.record.source).stem,
                 media_type=page.media_type,
-                size_bytes=page.entry.size,
+                size_bytes=page.size,
             )
         # This line is reached only when the async generator is fully exhausted.
-        self._completed = inventory
+        self._completed = inventory.watermark
+        self._run_inventory.set(inventory)
+        self._completed_scope = sync_scope.get()
 
     async def fetch(self, ref: DocRef) -> RawDocument:
-        """Read the exact blob named by a reference from its pinned inventory."""
+        """Read the exact artifact or blob named by a reference from its pinned inventory."""
         commit = ref.metadata.get(_COMMIT)
         if not isinstance(commit, str):
             raise GitSourceError("Git site reference has no pinned commit")
@@ -293,8 +361,8 @@ class GitSiteConnector:
         if inventory is None or page is None:
             raise GitSourceError("Git site reference does not belong to a known inventory")
         expected = {
-            _OBJECT_ID: page.entry.object_id,
-            _PATH: page.entry.path,
+            _OBJECT_ID: page.object_id,
+            _PATH: page.record.source,
             _ROUTE_DIGEST: page.record.digest,
             _MEDIA_TYPE: page.media_type,
         }
@@ -303,16 +371,20 @@ class GitSiteConnector:
             or ref.uri != page.uri
         ):
             raise GitSourceError("Git site reference contradicts its pinned inventory")
-        body = await inventory.reader.read_entry(page.entry, max_bytes=self._config.max_bytes)
+        body = page.content
+        if body is None:
+            body = await inventory.reader.read_blob(
+                page.object_id, max_bytes=self._config.max_bytes
+            )
         provenance = Provenance(
             source=SourceMetadata(
                 title=page.record.title or PurePosixPath(page.record.source).stem,
                 canonical_uri=page.uri,
                 source_id=page.record.identity,
-                version=page.entry.object_id,
+                version=page.object_id,
                 content_type=page.media_type,
             ),
-            snapshot=LocalSnapshot(path=page.entry.path),
+            snapshot=LocalSnapshot(path=page.record.source),
         )
         return RawDocument(
             source_id=page.record.identity,
@@ -323,8 +395,8 @@ class GitSiteConnector:
                 PROVENANCE_KEY: provenance.as_metadata_value(),
                 _VERSION_TOKEN: page.version_token,
                 _COMMIT: inventory.commit,
-                _OBJECT_ID: page.entry.object_id,
-                _PATH: page.entry.path,
+                _OBJECT_ID: page.object_id,
+                _PATH: page.record.source,
                 _ROUTE_DIGEST: page.record.digest,
             },
         )
@@ -341,6 +413,14 @@ class GitSiteConnector:
         and never leave the index. The fresh reader is closed when the enumeration ends.
         """
         inventory = self._run_inventory.get()
+        if (scope := sync_scope.get()) is not None:
+            if scope.recovered_ids is not None:
+                for identity in scope.recovered_ids:
+                    yield identity
+                return
+            if scope is not self._completed_scope:
+                raise GitSourceError("the completed sync inventory is no longer current")
+            inventory = self._current
         if inventory is not None:
             for page in inventory.pages:
                 yield page.record.identity

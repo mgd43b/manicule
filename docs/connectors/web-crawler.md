@@ -1,18 +1,13 @@
 # Website ingestion: a Git-backed site first, a crawler second
 
-The feature is "index this website". It is not one connector with a local mode and a network
-mode.
-
-The first source is a Git checkout containing pages we own. The later source is an HTTP crawler.
-They share route normalization, page metadata and HTML parsing, but they do not share discovery,
-fetching, credentials, failure modes or security boundaries. They are separate connector types for
-the same reason `confluence` and `confluence-snapshot` are separate: a configuration in which half
-the fields are forbidden depending on one mode flag is two sources hidden inside one model.
+Manicule can read a website from a Git revision or from its published HTTP pages. These
+connectors share route normalization, page metadata and HTML parsing. Each owns its discovery,
+fetching, credentials and failure handling.
 
 The implementation order is therefore:
 
-1. **`git-site`** indexes a pinned revision of a local repository. It is the useful first release
-   for content already on disk, and requires no connector-protocol changes.
+1. **`git-site`** indexes pages from a pinned local or HTTPS Git revision. Operators can
+   optionally build that revision before discovery.
 2. **`web-crawler` with an authoritative URL inventory** indexes the published site from a sitemap
    or another complete manifest.
 3. **Link-traversal crawling** follows only after the ingest pipeline has a durable fetched-
@@ -69,13 +64,18 @@ route_manifest = ".manicule-site.json"
 
 | Field | Default | Meaning |
 |---|---|---|
-| `repository` | required | Absolute or resolvable local Git worktree. Reads are bounded to this repository. |
-| `revision` | `HEAD` | Commit-ish resolved once at setup. It must resolve to a commit. |
+| `repository` | required | Local Git repository or HTTPS URL without credentials. |
+| `revision` | `HEAD` | Local commit-ish, or remote branch, tag or commit ID. Pinned once per sync. |
 | `content_root` | `.` | Repository-relative boundary containing page inputs. It may not escape the repository. |
 | `base_url` | required | Absolute HTTP(S) site root, with no credentials, query or fragment. |
 | `include` | page suffixes | Git-style path globs admitted as pages. `*` stops at `/`, `**` crosses it, and a leading `**/` matches zero directories as well as more. |
 | `exclude` | tool/draft paths | Globs applied after `include`; an exclusion always wins. |
 | `route_manifest` | absent | Optional repository-relative v1 route manifest. |
+| `prepare` | absent | Operator-owned build settings, described below. |
+| `token_env` | absent | Environment variable holding an HTTPS token. |
+| `username` | `x-access-token` | Username for token authentication. |
+| `credential_helper` | absent | Absolute path to a noninteractive Git credential helper, mutually exclusive with `token_env`. |
+| `fetch_timeout_s` | 300 | HTTPS fetch timeout in seconds, at most 3600. |
 | `max_bytes` | absent | Optional per-page ceiling. The Git reader retains its 256 MiB safety ceiling when absent. |
 
 The repository, revision name, content boundary, route policy and base URL are configuration, not
@@ -110,6 +110,20 @@ fields, and is validated before any document is yielded. Every `source` must be 
 under `content_root`, exist as a blob in the same commit, match the include/exclude rules and occur
 exactly once. Every non-empty `id` and normalized route must be unique.
 
+A page with `"exact": true` keeps its declared final slash. For example, under
+`https://docs.example.test/en-us/docs/`, this page is cited at
+`https://docs.example.test/en-us/docs/guide/topic.htm`.
+
+```json
+{"source": "guide/topic.md", "id": "topic", "route": "/guide/topic.htm", "exact": true}
+```
+
+Omitting `exact` keeps directory normalization, including for names ending in `.htm` or `.html`.
+Inference always produces directory routes. Exact routes still use canonical UTF-8 percent
+encoding and must stay inside the configured origin and base path. A leading slash is relative
+to that base. The final canonical routes must be unique, as must the effective IDs
+(`id` or the canonical route). Give a page an explicit ID to keep it stable across URL changes.
+
 When a manifest is present it is authoritative: a matched file omitted from it is not silently
 indexed under a guessed URL. That makes a stale generator output visible instead of creating a
 mixture of deliberate and invented routes.
@@ -128,6 +142,86 @@ guessing what each release would publish makes route identity depend on whicheve
 happened to be installed. A site with different rules supplies the manifest from its own build,
 where the routing authority already lives.
 
+### Preparing a rendered site
+
+Enable this only in operator-controlled configuration. The following example uses a private
+HTTPS repository. A local repository takes a path and no credential settings.
+
+```toml
+[connectors.manual]
+type = "git-site"
+schedule_s = 900
+
+[connectors.manual.options]
+repository = "https://git.example.test/team/manual.git"
+revision = "main"
+token_env = "MANUAL_GIT_TOKEN"
+base_url = "https://docs.example.test/en-us/docs/"
+
+[connectors.manual.options.prepare]
+argv = ["/opt/manual/bin/render", "--published-only"]
+timeout_s = 300
+env = { PATH = "/opt/manual/bin:/usr/bin:/bin", TZ = "UTC" }
+max_output_bytes = 268435456
+```
+
+The mirror uses the same shallow HTTPS fetch as `git-docs`. For a private origin, set
+`token_env` or supply an absolute `credential_helper` executable that implements Git's credential
+protocol without prompting. The helper must work unattended. Terminal prompts, inherited askpass
+programs and interactive Git Credential Manager flows are disabled. Missing configured tokens and
+authentication refusals surface as `enumeration_failure_code = "needs_auth"`. Fix the credential
+out of band and retry. Scheduled syncs never launch a browser login.
+
+Manicule runs the configured argument vector directly, with an absolute executable and no shell
+expansion. Sync requests and repository manifests cannot specify or override it. The working
+directory is a fresh export of the pinned commit's ordinary files, including executable bits.
+It has no `.git`, dirty changes or untracked files. Preparation refuses trees with symlinks or
+submodules. It replaces raw page selection, so omit `route_manifest`, custom globs and
+`content_root`. The process has closed standard input, discarded output, a private empty `HOME`
+and two supplied variables.
+
+- `MANICULE_SITE_COMMIT` is the full pinned commit ID.
+- `MANICULE_SITE_OUTPUT` is an empty staging directory for this invocation.
+
+Only literal `PATH`, `LANG`, `LC_ALL`, `TZ` and `SOURCE_DATE_EPOCH` values can be added in
+`prepare.env`. The server environment, Git credentials and browser sessions are never forwarded.
+Keep secrets out of arguments and settings. **An approved build can execute code from the
+checkout**, including plugins and dependency scripts. Environment isolation does not restrict
+filesystem or network access. Use a sandboxed runner for untrusted sources. The build timeout
+defaults to 300 seconds and can be set up to 3600 seconds.
+
+Write UTF-8 `manifest.json` at the staging root. Substitute the actual commit ID in this example.
+
+```json
+{
+  "version": 1,
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "pages": [
+    {"id": "install", "source": "rendered/install.html", "route": "/guide/install.htm"}
+  ]
+}
+```
+
+Here `source` is a staging-relative HTML artifact. Each page requires a stable ID and an exact
+route. Optional `title` and `media_type` (`text/html`) are supported. The same route and identity
+checks as for committed manifests apply. Only listed files enter the index. The manifest is
+limited to 4 MiB and 10,000 pages. All declared files must be regular, single-link files below
+staging, with no symlinks in any path. Manicule snapshots their bytes in memory before discovery
+and removes the temporary directories. The combined ceiling defaults to 256 MiB
+(`max_output_bytes`), in addition to any per-page `max_bytes` limit.
+
+Each sync builds afresh. Page tokens use the artifact SHA-256 and route metadata, so unchanged
+pages skip embedding even across commits. A failed fetch, build or validation leaves the previous
+index and checkpoint in place. A successful manifest is the complete publication, including
+when `pages` is empty. The follow-up reconciliation uses that inventory and honors the usual
+deletion ceiling. A standalone reconciliation fetches and builds afresh. Keep source-byte
+retention enabled for offline rebuilds of generated pages.
+
+If a retained sync stops before snapshot promotion, the next sync replaces its unfinished
+inventory and prepares the site afresh. This avoids combining a journaled prefix with a
+different build of the same commit. Once promoted, the verified snapshot supplies both
+content and membership for offline indexing and reconciliation, even after a restart.
+
 ### 1.3 Identity
 
 Identity priority is:
@@ -135,28 +229,27 @@ Identity priority is:
 1. `id` in the route manifest;
 2. the normalized route, relative to the configured site root.
 
-The local path is never the default identity. A repository can move, and a checkout on another
+The route determines identity when a committed page has no ID. A repository can move, and a checkout on another
 machine must produce the same documents. A route rename is a delete plus an add unless the manifest
 keeps the same explicit id; that makes the migration an author decision instead of a fuzzy rename
 guess based on content.
 
-`DocRef.metadata` carries the repository-relative source path, Git blob id, canonical URL and route
+`DocRef` carries the relative path, Git blob ID or artifact digest, canonical URL and route
 record digest needed by `fetch`. It never carries the repository's absolute path. Two files claiming
 one id or route are both refused before discovery completes; choosing the first would silently lose
 a page and choosing the second would silently overwrite it at `(workspace, connector, source_id)`.
 
 ### 1.4 Discovery and change detection
 
-At setup:
+For direct Git pages, before discovery:
 
 1. resolve `revision^{commit}`;
 2. list the commit tree below `content_root` in stable bytewise path order;
 3. read and validate the route manifest, if configured; and
 4. build a bounded page inventory containing no body bytes.
 
-Only ordinary Git blobs are pages. Symlinks and submodule entries are refused when a manifest names
-them and otherwise excluded from the inferred inventory; following either would make a pinned tree
-reach bytes outside the commit whose identity it claims.
+Only ordinary Git blobs are pages in this mode. Manicule rejects manifest entries pointing to
+symlinks or submodules and skips them during inference.
 
 `discover` yields the complete inventory on every sync. Git tree enumeration is local and cheap;
 the existing pipeline compares per-document tokens before fetching, so an unchanged page never
@@ -181,7 +274,7 @@ place, as required by the connector contract.
 
 ### 1.5 Fetch and provenance
 
-`fetch` uses `git cat-file blob <id>` (or an equivalent batch process) against the pinned
+For direct pages, `fetch` uses `git cat-file blob <id>` (or an equivalent batch process) against the pinned
 repository. It verifies that the requested blob is the one in the pinned inventory and applies the
 configured byte limit before returning it. It never opens a path supplied by `DocRef` and never
 runs a Git hook, checkout, build or submodule command.
@@ -191,24 +284,22 @@ The returned `RawDocument` has:
 - `source_id`: the manifest id or normalized route;
 - `uri`: the canonical HTTP(S) URL, not a `file:` URI;
 - `media_type`: manifest declaration or the project's deterministic suffix table;
-- `content`: the exact Git blob bytes; and
+- `content`: the exact Git blob or rendered bytes; and
 - `metadata.source_provenance`: a validated `Provenance` record.
 
-`SourceMetadata` records the title when declared, canonical URL, stable source id, Git blob id as
-the source version and the published content type. `LocalSnapshot.path` is the repository-relative
-path. It has no `retrieved_at`: a commit timestamp is when a commit was written, not when a page was
-published or this checkout was retrieved.
+`SourceMetadata` records the title when declared, canonical URL, stable source id, Git blob id or
+artifact SHA-256 as the source version and the published content type. `LocalSnapshot.path` is
+the repository-relative or staging-relative path. It has no `retrieved_at` because a commit
+timestamp tells us only when a commit was written.
 
 Raw Markdown and MDX use the existing parsers. HTML uses the existing structural parser, preserving
 the page's own heading ids, tables, lists and code. If the public site's fragments differ from the
-source Markdown parser's slug convention, the route manifest should point at committed rendered
-HTML instead; the connector does not claim that one generator's invented fragments are another
-generator's published addresses.
+source Markdown parser's slug convention, use a committed HTML page or enable preparation to
+index the generator’s rendered HTML.
 
 ### 1.6 Referencing the repository instead of retaining another copy
 
-For an owned repository that is guaranteed to remain mounted, the website should be able to opt out
-without changing retention for every other source:
+For a repository that stays mounted, you can opt out per source when indexing direct Git blobs.
 
 ```toml
 [connectors.product-docs]
@@ -302,16 +393,12 @@ proved. A configuration change gets a new scope fingerprint and a complete repla
 
 ### 1.8 Git process boundary
 
-Use one long-lived `git cat-file --batch` subprocess per connector instance for blob sizes and
-content. Invoke Git with a fixed argv, `cwd=repository`, `GIT_OPTIONAL_LOCKS=0`, and prompts and
-external helpers disabled. Do not invoke a shell. Put user-configured revisions after Git's
-end-of-options marker, resolve them once, validate the resulting object id, and use only that object
-id in later commands. A fixed argv prevents shell injection; the end-of-options boundary separately
-prevents a revision beginning with `-` from becoming a Git option. Stderr is bounded and converted
-to typed connector errors without reflecting repository content.
-
-The first implementation may use one fixed-argv subprocess per operation if that is clearer. The
-batch process is a performance improvement, not part of the contract.
+The reader resolves the revision after Git's end-of-options marker, validates the commit ID
+and reads objects with `git cat-file --batch`. Git runs with a fixed argument vector, optional
+locks disabled, no terminal prompts and no system or global configuration. Only the HTTPS
+mirror receives the configured helper or token. An operator-supplied helper must implement the
+Git credential protocol without opening any UI. Its stderr is withheld from diagnostic messages.
+The build receives only the exported tree and the environment described above.
 
 ## 2. The network connector: `web-crawler`
 
@@ -504,7 +591,7 @@ paths, page titles, response fragments and exception text do not enter shared st
 
 Deletion is authorized only by a complete inventory under the same scope fingerprint:
 
-- `git-site`: exhaustion of the pinned commit tree and route manifest;
+- `git-site` requires the complete pinned page inventory or a validated build publication.
 - sitemap crawler: exhaustion of every sitemap in the bounded sitemap-index graph; and
 - traversal crawler: exhaustion of the durable frontier with no limiting condition.
 

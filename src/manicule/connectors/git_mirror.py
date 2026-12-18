@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
+    "GitAuthenticationError",
     "GitFetchError",
     "GitMirror",
     "tip_ref",
@@ -82,6 +83,10 @@ class GitFetchError(GitSourceError):
     """A remote could not be reached, refused the request, or did not have the revision."""
 
 
+class GitAuthenticationError(GitFetchError):
+    """Git could not obtain a usable credential without prompting."""
+
+
 class GitMirror:
     """One remote's bare mirror, refreshed on demand.
 
@@ -91,6 +96,7 @@ class GitMirror:
         token: The credential, or ``None`` for a remote that needs none. Sent as the password of
             HTTP Basic authentication, which is what GitHub, GitLab and Gitea all accept for a
             personal access token.
+        credential_helper: Absolute path to an operator-provided noninteractive Git helper.
         username: The user name that goes with the token. ``x-access-token`` is accepted by
             GitHub for any token; the others ignore it.
         timeout_s: Longest one fetch may take.
@@ -105,6 +111,7 @@ class GitMirror:
         directory: Path,
         *,
         token: str | None = None,
+        credential_helper: str | None = None,
         username: str = "x-access-token",
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         allowed_protocols: str = "https",
@@ -113,6 +120,7 @@ class GitMirror:
         self._url = url
         self._directory = directory
         self._token = token
+        self._credential_helper = credential_helper
         self._username = username
         self._timeout_s = max(1.0, timeout_s)
         self._allowed_protocols = allowed_protocols
@@ -201,6 +209,13 @@ class GitMirror:
             ("maintenance.autoDetach", "false"),
             ("http.followRedirects", "initial"),
         ]
+        if self._credential_helper:
+            entries.extend(
+                [
+                    ("credential.helper", self._credential_helper),
+                    ("credential.interactive", "false"),
+                ]
+            )
         if self._token is not None:
             origin = urlsplit(self._url)
             encoded = base64.b64encode(f"{self._username}:{self._token}".encode()).decode("ascii")
@@ -239,7 +254,27 @@ class GitMirror:
             msg = f"git timed out after {self._timeout_s:.0f}s while {what}"
             raise GitFetchError(msg) from exc
         if returncode != 0:
-            msg = f"git failed (exit status {returncode}) while {what}{self._explain(tail)}"
+            lowered = tail.lower()
+            if any(
+                marker in lowered
+                for marker in (
+                    b"authentication failed",
+                    b"could not read username",
+                    b"could not read password",
+                    b"returned error: 401",
+                    b"returned error: 403",
+                    b"terminal prompts disabled",
+                    b"unable to get password",
+                    b"credential helper",
+                    b"interactivity has been disabled",
+                )
+            ):
+                raise GitAuthenticationError(
+                    "Git needs a valid noninteractive credential for this repository"
+                )
+            # A helper's secret is unknown to us, so its diagnostics cannot be redacted.
+            detail = "" if self._credential_helper else self._explain(tail)
+            msg = f"git failed (exit status {returncode}) while {what}{detail}"
             raise GitFetchError(msg)
 
     def _explain(self, stderr: bytes) -> str:
@@ -258,12 +293,7 @@ class GitMirror:
             return ""
         lowered = text.lower()
         hint = ""
-        if any(
-            marker in lowered
-            for marker in ("authentication failed", "could not read username", "401", "403")
-        ):
-            hint = " Check that the token in token_env can read this repository."
-        elif "not found" in lowered or "couldn't find remote ref" in lowered:
+        if "not found" in lowered or "couldn't find remote ref" in lowered:
             hint = " Check the repository address and the revision."
         else:
             hint = (

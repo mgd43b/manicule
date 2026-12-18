@@ -497,6 +497,7 @@ class AcquisitionStore(Protocol):
         scope_fingerprint: str = "",
         full_inventory_authority: str = "",
         enumerates_full_inventory: bool = False,
+        restart_unpromoted_inventory: bool = False,
         promotion_policy: SnapshotPromotionPolicy = SnapshotPromotionPolicy.REQUIRE_COMPLETE,
         now: datetime,
         expires_at: datetime,

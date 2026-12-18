@@ -11,17 +11,27 @@ from pathlib import PurePosixPath
 from typing import Any, Literal, Self
 from urllib.parse import quote, unquote_to_bytes, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 __all__ = [
     "DEFAULT_PAGE_SUFFIXES",
     "MAX_MANIFEST_BYTES",
     "MAX_MANIFEST_PAGES",
+    "RouteInventory",
     "SiteManifest",
     "SiteManifestPage",
     "SiteRouteError",
     "SiteRouteRecord",
     "canonical_site_url",
+    "decode_site_manifest",
     "infer_site_records",
     "normalize_base_url",
     "normalize_repository_path",
@@ -93,8 +103,8 @@ def _decoded_route_segment(value: str) -> str:
     return decoded
 
 
-def normalize_site_route(value: str) -> str:
-    """Return one directory-style, percent-encoded route under the configured site root."""
+def normalize_site_route(value: str, *, exact: bool = False) -> str:
+    """Encode a route, preserving its final slash only for explicit exact routes."""
     value = _plain_text(value, field="route", maximum=MAX_PATH_LENGTH)
     parsed = urlsplit(value)
     if (
@@ -103,6 +113,9 @@ def normalize_site_route(value: str) -> str:
         or parsed.query
         or parsed.fragment
         or not value.startswith("/")
+        or value.startswith("//")
+        or "?" in value
+        or "#" in value
     ):
         raise SiteRouteError("route must be an absolute site path without an origin or suffix")
     if "\\" in parsed.path:
@@ -111,7 +124,8 @@ def normalize_site_route(value: str) -> str:
     if len(segments) > MAX_ROUTE_DEPTH:
         raise SiteRouteError(f"route may contain at most {MAX_ROUTE_DEPTH} segments")
     encoded = [quote(_decoded_route_segment(segment), safe="-._~") for segment in segments]
-    return "/" if not encoded else f"/{'/'.join(encoded)}/"
+    path = "/" + "/".join(encoded)
+    return path if not encoded or (exact and not value.endswith("/")) else path + "/"
 
 
 def normalize_base_url(value: str) -> str:
@@ -140,16 +154,20 @@ def normalize_base_url(value: str) -> str:
     return urlunsplit((scheme, host, root, "", ""))
 
 
-def canonical_site_url(base_url: str, route: str) -> str:
+def canonical_site_url(base_url: str, route: str, *, exact: bool = False) -> str:
     """Join a normalized site-relative route without allowing an origin or root escape."""
     base = normalize_base_url(base_url)
-    normalized_route = normalize_site_route(route)
+    normalized_route = normalize_site_route(route, exact=exact)
     parsed = urlsplit(base)
     root = parsed.path.rstrip("/")
     path = f"{root}{normalized_route}" if root else normalized_route
     joined = urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
-    if (urlsplit(joined).scheme, urlsplit(joined).netloc) != (parsed.scheme, parsed.netloc):
-        raise SiteRouteError("route changed the configured site origin")
+    result = urlsplit(joined)
+    if (result.scheme, result.netloc) != (
+        parsed.scheme,
+        parsed.netloc,
+    ) or not result.path.startswith(parsed.path):
+        raise SiteRouteError("route escaped the configured site root")
     return joined
 
 
@@ -160,6 +178,7 @@ class SiteManifestPage(BaseModel):
 
     source: str = Field(min_length=1, max_length=MAX_PATH_LENGTH)
     id: str | None = Field(default=None, min_length=1, max_length=MAX_ID_LENGTH)
+    exact: StrictBool = False
     route: str = Field(min_length=1, max_length=MAX_PATH_LENGTH)
     title: str | None = Field(default=None, min_length=1, max_length=MAX_TITLE_LENGTH)
     media_type: str | None = Field(default=None, min_length=1, max_length=MAX_MEDIA_TYPE_LENGTH)
@@ -171,8 +190,8 @@ class SiteManifestPage(BaseModel):
 
     @field_validator("route")
     @classmethod
-    def _route(cls, value: str) -> str:
-        return normalize_site_route(value)
+    def _route(cls, value: str, info: ValidationInfo) -> str:
+        return normalize_site_route(value, exact=info.data.get("exact", False))
 
     @field_validator("id")
     @classmethod
@@ -197,13 +216,20 @@ class SiteManifestPage(BaseModel):
         return value
 
 
-class SiteManifest(BaseModel):
+class RouteInventory[Page: SiteManifestPage](BaseModel):
     """The closed v1 route manifest, validated as one atomic inventory."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     version: Literal[1]
-    pages: tuple[SiteManifestPage, ...] = Field(max_length=MAX_MANIFEST_PAGES)
+    pages: tuple[Page, ...] = Field(max_length=MAX_MANIFEST_PAGES)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int:
+            raise SiteRouteError("manifest version must be an integer")
+        return value
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
@@ -214,15 +240,13 @@ class SiteManifest(BaseModel):
             lambda page: page.id,
         )
         _require_unique(self.pages, "route", lambda page: page.route)
-        # **The namespace `identity` actually reads, which is neither of the two above.**
-        # `SiteRouteRecord.identity` is `self.id or self.route`, so ids and routes share one
-        # space — and checking each separately admits a collision between them. A page with
-        # `id: "/b/"` and a *different* page whose route is `/b/` both answer `/b/`, both checks
-        # pass, and the manifest is accepted. The two then collapse onto one document identity:
-        # the inventory keyed by identity keeps whichever was built last and the other page is
-        # silently not indexed, with nothing anywhere reporting a document it did not store.
+        # Explicit ids and fallback routes share the same document namespace.
         _require_unique(self.pages, "identity", lambda page: page.id or page.route)
         return self
+
+
+class SiteManifest(RouteInventory[SiteManifestPage]):
+    """The v1 route inventory committed alongside Git sources."""
 
 
 class SiteRouteRecord(SiteManifestPage):
@@ -239,7 +263,8 @@ class SiteRouteRecord(SiteManifestPage):
     @property
     def digest(self) -> str:
         canonical = json.dumps(
-            self.model_dump(mode="json"),
+            # Keep existing directory-route version tokens stable.
+            self.model_dump(mode="json", exclude={"exact"}),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -267,15 +292,21 @@ def _object_without_duplicate_keys(pairs: Sequence[tuple[str, Any]]) -> Mapping[
     return found
 
 
-def parse_site_manifest(data: bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) -> SiteManifest:
-    """Decode a bounded manifest while refusing duplicate JSON keys and unknown fields."""
+def decode_site_manifest(data: bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) -> object:
+    """Bound both manifest formats and refuse duplicate keys before model validation."""
     if len(data) > max_bytes:
         raise SiteRouteError(f"site manifest exceeds the {max_bytes}-byte limit")
     try:
-        decoded = json.loads(data, object_pairs_hook=_object_without_duplicate_keys)
+        return json.loads(
+            data.decode("utf-8-sig"), object_pairs_hook=_object_without_duplicate_keys
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SiteRouteError("site manifest is not valid UTF-8 JSON") from exc
-    return SiteManifest.model_validate(decoded)
+
+
+def parse_site_manifest(data: bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) -> SiteManifest:
+    """Validate the closed committed route manifest."""
+    return SiteManifest.model_validate(decode_site_manifest(data, max_bytes=max_bytes))
 
 
 def _relative_to_content_root(source: str, content_root: str) -> tuple[str, ...]:

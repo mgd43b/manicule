@@ -63,6 +63,7 @@ from manicule.chunking import finalize_chunks
 from manicule.connectors.errors import (
     BodyUnavailableError,
     CursorExpiredError,
+    GitNeedsAuthError,
     NotFoundError,
     PinnedIdentityError,
     RemoteError,
@@ -114,7 +115,7 @@ from manicule.core.ids import content_hash, document_id
 from manicule.core.knowledge import KNOWLEDGE_KEY, Knowledge
 from manicule.core.protocols import BatchedDiscoveryConnector, EnumerationProgressConnector
 from manicule.core.provenance import Provenance
-from manicule.core.sources import DiscoveredDoc, DocRef, EnumerationProgress, SourceId
+from manicule.core.sources import DiscoveredDoc, DocRef, EnumerationProgress, SourceId, sync_scope
 from manicule.ingest.capacity import CapacityDiagnostic, CapacityRefusedError
 from manicule.ingest.containers import retire_subtree
 from manicule.ingest.embedding import DEFAULT_TARGET_BATCH_TOKENS, EmbeddingWork, embed_or_reuse
@@ -296,7 +297,9 @@ def _enumeration_diagnostic(exc: Exception) -> AcquisitionDiagnostic | None:
     it, because an ``UNKNOWN`` stamped over every failure would tell an operator nothing the
     error type did not.
     """
-    if isinstance(exc, RequestTimeoutError):
+    if isinstance(exc, GitNeedsAuthError):
+        code = AcquisitionFailureCode.NEEDS_AUTH
+    elif isinstance(exc, RequestTimeoutError):
         code = AcquisitionFailureCode.SOURCE_TIMEOUT
     elif isinstance(exc, CursorExpiredError):
         code = AcquisitionFailureCode.CURSOR_EXPIRED
@@ -1419,6 +1422,8 @@ class IngestPipeline:
             scope_fingerprint=scope_fingerprint,
             full_inventory_authority=full_inventory_authority,
             enumerates_full_inventory=snapshot_enumerates_full_inventory(connector),
+            restart_unpromoted_inventory=getattr(connector, "restart_unpromoted_inventory", False)
+            is True,
             promotion_policy=self._snapshot_policy,
             now=now,
             expires_at=now + timedelta(seconds=self._acquisition_lease_s),
@@ -1903,7 +1908,6 @@ class IngestPipeline:
         acquisitions = run.acquisitions
         if acquisitions is None:  # pragma: no cover - selected structurally
             return
-        await self._verify_resumed_snapshot(run, acquisitions)
 
         async def owned(work: Coroutine[object, object, None], name: str) -> None:
             async with asyncio.TaskGroup() as ownership:
@@ -1912,6 +1916,8 @@ class IngestPipeline:
                     self._heartbeat_acquisition_until_done(run, task), name="lease-heartbeat"
                 )
 
+        if run.snapshot_completeness is not None:
+            await owned(self._verify_resumed_snapshot(run, acquisitions), "snapshot-verification")
         if run.acquisition_state is AcquisitionRunState.ENUMERATING:
             if run.resume_completed:
                 run.report.enumeration_completed = True
@@ -2078,10 +2084,29 @@ class IngestPipeline:
     async def _verify_resumed_snapshot(run: _Sync, acquisitions: AcquisitionStore) -> None:
         if run.snapshot_completeness is None:
             return
-        if await acquisitions.verify_snapshot_manifest(run.acquisition_run_id):
+        if not await acquisitions.verify_snapshot_manifest(run.acquisition_run_id):
+            msg = "promoted source snapshot failed its canonical evidence verification"
+            raise RuntimeError(msg)
+        scope = sync_scope.get()
+        if (
+            scope is None
+            or run.acquire_only
+            or getattr(run.connector, "restart_unpromoted_inventory", False) is not True
+        ):
             return
-        msg = "promoted source snapshot failed its canonical evidence verification"
-        raise RuntimeError(msg)
+        # The follow-up pass must agree with this verified snapshot even if the source
+        # has moved or its build tool is no longer available.
+        ids: list[SourceId] = []
+        after = None
+        while records := await acquisitions.list_acquisition_records(
+            run.acquisition_run_id, after_sequence=after, limit=JOURNAL_PAGE
+        ):
+            ids.extend(record.source.ref.source_id for record in records)
+            after = records[-1].sequence
+        if len(ids) != run.accepted:
+            raise RuntimeError("verified inventory changed during recovery")
+        scope.recovered_ids = tuple(ids)
+        scope.recovered_snapshot_id = run.acquisition_run_id
 
     async def _owned_acquisition(self, run: _Sync, work: Awaitable[bool]) -> bool:
         """Run a bool-returning acquisition phase with the same independent lease heartbeat."""
@@ -2398,10 +2423,15 @@ class IngestPipeline:
             its failed predecessor recorded.
             """
             nonlocal persisted, persisted_at
-            if progress_source is None:
-                return
-            snapshot = progress_source.enumeration_progress()
-            self._stamp_enumeration_progress(run, snapshot)
+            snapshot = progress_source.enumeration_progress() if progress_source else None
+            if snapshot is not None:
+                self._stamp_enumeration_progress(run, snapshot)
+            elif (
+                isinstance(diagnostic, AcquisitionDiagnostic)
+                and diagnostic.code is AcquisitionFailureCode.NEEDS_AUTH
+            ):
+                # A Git fetch can be refused before any inventory or paging exists.
+                snapshot = EnumerationProgress(offset=run.accepted)
             if progress_store is None or snapshot is None:
                 return
             effective = diagnostic

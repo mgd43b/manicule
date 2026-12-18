@@ -270,3 +270,63 @@ def test_route_digests_ignore_json_formatting_and_manifest_order() -> None:
     assert [(record.source, record.digest) for record in first] == [
         (record.source, record.digest) for record in second
     ]
+
+
+@pytest.mark.parametrize(
+    ("route", "canonical"),
+    [
+        ("/guide/topic.htm", "/guide/topic.htm"),
+        ("/guide/topic.html", "/guide/topic.html"),
+        ("/guide/", "/guide/"),
+        ("/guide", "/guide"),
+        ("/caf%c3%a9/a%20b.htm", "/caf%C3%A9/a%20b.htm"),
+        ("/", "/"),
+    ],
+)
+def test_exact_routes_keep_their_final_slash_through_record_conversion(
+    route: str, canonical: str
+) -> None:
+    manifest = parse_site_manifest(_manifest({"source": "a.md", "route": route, "exact": True}))
+    (record,) = records_from_manifest(manifest, ["a.md"])
+    assert record.identity == record.route == canonical
+    assert (
+        canonical_site_url("https://docs.example.test/en-us/docs", record.route, exact=record.exact)
+        == "https://docs.example.test/en-us/docs" + canonical
+    )
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/../secret",
+        "/%2E%2e/private",
+        "/a%2fb",
+        "/a%5Cb",
+        "https://other.test/a",
+        "//other.test/a",
+        "///other.test/a",
+        "/a?",
+        "/a#",
+    ],
+)
+def test_exact_routes_cannot_escape_the_site_root(route: str) -> None:
+    with pytest.raises(ValidationError):
+        parse_site_manifest(_manifest({"source": "a.md", "route": route, "exact": True}))
+    with pytest.raises(SiteRouteError):
+        canonical_site_url("https://docs.example.test/docs/", route, exact=True)
+
+
+def test_exact_collision_checks_use_the_canonical_route_and_effective_identity() -> None:
+    page: dict[str, object] = {"source": "a.md", "route": "/t%6Fpic.htm", "exact": True}
+    with pytest.raises(ValidationError, match="duplicate page route"):
+        parse_site_manifest(
+            _manifest(page, {"source": "b.md", "route": "/topic.htm", "exact": True})
+        )
+    with pytest.raises(ValidationError, match="duplicate page identity"):
+        parse_site_manifest(_manifest(page, {"source": "b.md", "route": "/b", "id": "/topic.htm"}))
+    parsed = parse_site_manifest(_manifest(page, {"source": "b.md", "route": "/topic.htm"}))
+    assert [p.route for p in parsed.pages] == ["/topic.htm", "/topic.htm/"]
+
+
+def test_committed_utf8_manifest_can_start_with_a_byte_order_mark() -> None:
+    assert parse_site_manifest(b"\xef\xbb\xbf" + _manifest()).pages == ()

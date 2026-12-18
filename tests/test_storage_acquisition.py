@@ -1283,8 +1283,10 @@ async def test_claim_reconciles_every_legacy_overlap_to_one_authoritative_safe_r
     )
 
 
+@pytest.mark.parametrize("restart", [False, True])
 async def test_an_active_connector_does_not_block_an_independent_connector(
     store: SqliteDocStore,
+    restart: bool,
 ) -> None:
     expiry = _NOW + timedelta(minutes=1)
     first = await store.claim_or_create_acquisition_run(
@@ -1294,7 +1296,12 @@ async def test_an_active_connector_does_not_block_an_independent_connector(
         "drive", "drive-run", "drive-owner", now=_NOW, expires_at=expiry
     )
     blocked = await store.claim_or_create_acquisition_run(
-        "wiki", "duplicate", "other-owner", now=_NOW, expires_at=expiry
+        "wiki",
+        "duplicate",
+        "other-owner",
+        now=_NOW,
+        expires_at=expiry,
+        restart_unpromoted_inventory=restart,
     )
 
     assert first is not None

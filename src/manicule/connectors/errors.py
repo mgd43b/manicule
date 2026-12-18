@@ -33,6 +33,7 @@ __all__ = [
     "CrawlerTransportError",
     "CredentialError",
     "CursorExpiredError",
+    "GitNeedsAuthError",
     "GrantRevokedError",
     "MailboxMismatchError",
     "NotFoundError",
@@ -51,6 +52,10 @@ __all__ = [
 
 class ConnectorError(ManiculeError):
     """A connector could not do what it was asked."""
+
+
+class GitNeedsAuthError(ConnectorError):
+    """A noninteractive fetch requires a credential or a replacement for a rejected one."""
 
 
 class CrawlerPolicyError(ConnectorError):
