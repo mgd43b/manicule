@@ -48,20 +48,13 @@ def grammar_cache() -> None:
     per-test cache directory is empty by construction — so every assertion about the code
     parser would skip or refuse, on a machine where the grammars are sitting right there.
 
-    It was invisible for the worst possible reason: the pack resolves its cache through
-    ``platformdirs``, which honors ``XDG_CACHE_HOME`` on Linux and uses
-    ``~/Library/Caches`` on macOS. The suite therefore passed on a developer's machine and
-    failed on CI, which is exactly the "one corpus, two behaviors" split that
-    ``manicule.parsers.grammars`` exists to prevent — arriving through the test harness rather
-    than through the code.
-
-    Session-scoped and autouse so it runs before any function-scoped fixture has redirected
-    anything: at this point the environment is the real one, so the path captured here is the
-    real cache, and every later ``configure_pack`` call restores that same path explicitly.
+    Pin the pack's default before the fixture changes XDG_CACHE_HOME. A PackConfig
+    override alone would leave the original files outside the default root on Linux,
+    where pack 2.2 requires separate installation records for them.
     """
     from manicule.parsers import grammars  # noqa: PLC0415 - a parsing extra, not core
 
-    grammars.configure_pack(grammars.DECLARED_LANGUAGES)
+    os.environ[grammars.CACHE_DIR_ENV] = str(grammars.cache_root())
 
 
 @pytest.fixture(scope="session", autouse=True)

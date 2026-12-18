@@ -1880,12 +1880,17 @@ Three options were on the table and all three are settled here:
 | **Build grammars at install time** | **rejected**, and recorded so it is not re-proposed: it needs a C toolchain on the user's machine, and the API for building a shared library was removed from `py-tree-sitter` at 0.22 |
 | **Ship the cache directory as a copyable artifact** | **taken, with a manifest.** A bare cache directory is a set of files with no statement of which release, which platform or which bytes they are. That statement is the whole difference between a copyable artifact and a copyable guess |
 
-**The bundle is a source, never the cache.** Seeding copies libraries out of it into the
-configured cache and the ordinary load path takes over. Two reasons: a bundle installed under
-`site-packages` is read-only on any sensibly built image, and one cache directory means one
-answer to "which grammars does this machine have" — the thing `missing_grammars` reports and
-the pre-seed asserts. The library directory is still laid out as a cache, so a read-only
-container can be pointed straight at it and skip the copy.
+**Choose the offline cache before startup.** Leave `grammar_cache_dir` unset to seed the
+per-user default. For a different private root, set `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`
+in the process environment. For example, a read-only deployment can set it to
+`/opt/manicule/grammars/libs` when the trusted bundle lives at `/opt/manicule/grammars`.
+Only use a root controlled by the operator. The pack trusts digest files there.
+
+Since 2.2, the pack verifies libraries outside this default against a separate record of
+its own downloads at that exact path. A cache selected only through `grammar_cache_dir`
+still works for native downloads. An offline copy to such a directory would lack that
+record, so seeding stops before copying and explains how to choose a private default.
+`doctor` checks for installation records even when the library files are already present.
 
 **`prefetch` consults the bundle first and the network only for what is left.** That order is
 what makes an air-gapped install work rather than merely fail politely, and it is also the

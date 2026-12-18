@@ -97,7 +97,7 @@ def bundle(tmp_path_factory: pytest.TempPathFactory) -> grammar_bundle.GrammarBu
 
 
 @pytest.fixture
-def empty_cache(tmp_path: Path) -> Path:
+def empty_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A cache directory with no grammars in it, and no route to fetch any.
 
     **Where the pack will read**, which is what every user of this fixture means — it seeds into
@@ -108,6 +108,7 @@ def empty_cache(tmp_path: Path) -> Path:
     """
     cache = tmp_path / "cache"
     cache.mkdir()
+    monkeypatch.setenv(grammars.CACHE_DIR_ENV, str(cache))
     grammars.configure_pack(
         grammars.DECLARED_LANGUAGES, cache_dir=cache, manifest_url=UNREACHABLE_MANIFEST
     )
@@ -414,6 +415,7 @@ async def test_doctor_fix_seeds_the_air_gapped_install_and_then_reports_it_healt
 
     monkeypatch.setenv(grammar_bundle.BUNDLE_DIR_ENV, str(bundle.root))
     cache = tmp_path / "cache"
+    monkeypatch.setenv(grammars.CACHE_DIR_ENV, str(cache))
     backend = FakeBackend()
     backend.settings = Settings(
         plugins={  # pyright: ignore[reportArgumentType] - validated on the way in
@@ -446,8 +448,37 @@ def _grammar_check(diagnosis: Diagnosis) -> Check:
     return found
 
 
-def test_a_read_only_bundle_is_a_cache_directory_in_its_own_right(
+def test_configured_cache_does_not_promote_a_copy_to_an_installed_grammar(
     bundle: grammar_bundle.GrammarBundle, tmp_path: Path
+) -> None:
+    """A non-default cache needs the pack's installation record, even with a digest."""
+    copied = grammar_bundle.read(_copied_bundle(bundle, tmp_path))
+    grammars.configure_pack(
+        BUNDLE_LANGUAGES, cache_dir=copied.cache_root, manifest_url=UNREACHABLE_MANIFEST
+    )
+
+    assert grammars.missing_grammars(BUNDLE_LANGUAGES) == BUNDLE_LANGUAGES
+    assert not grammars.is_available("python")
+    with pytest.raises(grammars.GrammarUnusableError):
+        grammars.load_parser("python")
+    copied.verify()
+
+
+def test_offline_seed_refuses_an_unregistered_destination_before_copy(
+    bundle: grammar_bundle.GrammarBundle, tmp_path: Path
+) -> None:
+    """Do not report a successful offline seed when the pack would reject every copy."""
+    cache = tmp_path / "other"
+    grammars.configure_pack(BUNDLE_LANGUAGES, cache_dir=cache, manifest_url=UNREACHABLE_MANIFEST)
+    with pytest.raises(
+        grammar_bundle.GrammarBundleError, match="TREE_SITTER_LANGUAGE_PACK_CACHE_DIR"
+    ):
+        grammars.prefetch(BUNDLE_LANGUAGES, bundle_dir=bundle.root)
+    assert not list(cache.rglob("*.sha256"))
+
+
+def test_a_read_only_bundle_is_a_cache_directory_in_its_own_right(
+    bundle: grammar_bundle.GrammarBundle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A container with a read-only filesystem needs no copy at all.
 
@@ -460,9 +491,10 @@ def test_a_read_only_bundle_is_a_cache_directory_in_its_own_right(
     shutil.copytree(bundle.root, read_only)
     _make_read_only(read_only)
     try:
+        root = grammar_bundle.read(read_only).cache_root
+        monkeypatch.setenv(grammars.CACHE_DIR_ENV, str(root))
         grammars.configure_pack(
             grammars.DECLARED_LANGUAGES,
-            cache_dir=grammar_bundle.read(read_only).cache_root,
             manifest_url=UNREACHABLE_MANIFEST,
         )
 
@@ -860,7 +892,7 @@ def test_a_grammar_that_cannot_be_loaded_refuses_instead_of_declining(tmp_path: 
 
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["reported_as_present"] is True
+    assert report["available"] is False
     assert report["type"] == "GrammarUnusableError"
     assert report["is_parse_error"] is False
     assert report["is_grammar_unavailable"] is True
@@ -1046,7 +1078,7 @@ def test_a_bundle_cannot_be_built_for_a_language_manicule_does_not_declare(
 
 
 def test_building_a_bundle_leaves_the_pack_where_it_found_it(
-    tmp_path: Path, empty_cache: Path
+    tmp_path: Path, bundle: grammar_bundle.GrammarBundle
 ) -> None:
     """Each probe must leave the active pack untouched.
 
@@ -1055,16 +1087,13 @@ def test_building_a_bundle_leaves_the_pack_where_it_found_it(
     the per-user cache, and would spend the rest of its life looking for grammars where it has
     never put any.
     """
-    real_library = cached_library("python")  # named first: it puts the pack back on its default
-    shutil.copy2(real_library, empty_cache / real_library.name)
-    shutil.copy2(f"{real_library}.sha256", empty_cache)
+    cache = tmp_path / "custom"
     grammars.configure_pack(
-        grammars.DECLARED_LANGUAGES, cache_dir=empty_cache, manifest_url=UNREACHABLE_MANIFEST
+        grammars.DECLARED_LANGUAGES, cache_dir=cache, manifest_url=UNREACHABLE_MANIFEST
     )
+    grammar_bundle.build(["python"], tmp_path / "bundle", source=bundle.library_dir)
 
-    grammar_bundle.build(["python"], tmp_path / "bundle", source=empty_cache)
-
-    assert grammars.cache_directory() == empty_cache
+    assert grammars.cache_root() == cache
     assert os.environ[grammars.MANIFEST_URL_ENV] == UNREACHABLE_MANIFEST
 
 
@@ -1170,7 +1199,7 @@ libraries.mkdir(parents=True, exist_ok=True)
 broken = libraries / os.environ["MANICULE_TEST_LIBRARY_NAME"]
 broken.write_bytes(b"not a library")
 
-report = {"reported_as_present": grammars.is_available("python")}
+report = {"available": grammars.is_available("python")}
 try:
     grammars.load_parser("python")
 except grammars.GrammarUnavailableError as exc:

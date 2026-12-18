@@ -36,8 +36,8 @@ different embeddings, one corpus. Platform may change *throughput*; it must neve
 
 The wheel exposes canonical names through ``SupportedLanguage`` and query text through
 ``get_tags_query`` without network access. Each worker gets its own ``Pack``.
-``downloaded_languages()`` lists the cache by file name. Only ``language_cache_only()``
-loads native code here, checking the library against its digest without a download.
+``downloaded_languages()`` lists files, while ``available_languages()`` also checks for
+installation records. ``language_cache_only()`` verifies the digest when loading the library.
 Only an explicit pre-seed may reach the network.
 
 The manifest URL has no field on ``PackConfig``; the only hook the native library reads is
@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from tree_sitter_language_pack import Pack, PackConfig
 
 __all__ = [
+    "CACHE_DIR_ENV",
     "DECLARED_LANGUAGES",
     "DEFAULT_SCOPE_SEPARATOR",
     "DEFINITION_WRAPPERS",
@@ -80,6 +81,7 @@ __all__ = [
     "GrammarUnusableError",
     "bundle_status",
     "cache_directory",
+    "cache_root",
     "configure_pack",
     "is_available",
     "language_for_media_type",
@@ -96,8 +98,10 @@ __all__ = [
 
 _supported: frozenset[str] | None = None
 _config: PackConfig | None = None
-_default_cache_dir: str | None = None
 _pack_layout: tuple[str, ...] | None = None
+
+CACHE_DIR_ENV: Final = "TREE_SITTER_LANGUAGE_PACK_CACHE_DIR"
+"""Operator-selected private root where the pack accepts offline grammar copies."""
 
 MANIFEST_URL_ENV: Final = "TREE_SITTER_LANGUAGE_PACK_MANIFEST_URL"
 """Environment variable the pack reads to locate the grammar manifest.
@@ -534,12 +538,9 @@ def _base_of(resolved: Path) -> str:
     return _without_layout(resolved, library_layout())
 
 
-def _default_configure_base() -> str:
-    """Capture the original cache root even if HOME or XDG_CACHE_HOME later changes."""
-    global _default_cache_dir  # noqa: PLW0603 - a one-shot cache of an immutable value
-    if _default_cache_dir is None:
-        _default_cache_dir = _base_of(cache_directory())
-    return _default_cache_dir
+def cache_root() -> Path:
+    """The configured root, without the versioned layout appended by the pack."""
+    return Path(_base_of(cache_directory()))
 
 
 def configure_pack(
@@ -553,9 +554,9 @@ def configure_pack(
     Both overrides exist for deployments rather than for taste: a container image wants the
     cache inside the image, and an air-gapped site wants the manifest on its own mirror.
 
-    A fresh handle drops the previous registry. Keep the original per-user cache as
-    the default and accept both a root and the library directory returned by
-    :func:`cache_directory` so that reading back the configuration is idempotent.
+    With no override let the pack resolve its own default. Since 2.2 it verifies
+    libraries outside that root against its private installation ledger. Never promote
+    an arbitrary configured path to the default by changing the process environment.
 
     Args:
         languages: The declared set, recorded with the pack so its own prefetch entry points
@@ -566,31 +567,34 @@ def configure_pack(
     """
     import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
 
-    default_cache = _default_configure_base()
     if manifest_url is None:
         os.environ.pop(MANIFEST_URL_ENV, None)
     else:
         os.environ[MANIFEST_URL_ENV] = manifest_url
     global _config  # noqa: PLW0603 - publish one configuration to all workers
     _config = pack.PackConfig(
-        cache_dir=_base_of(cache_dir) if cache_dir is not None else default_cache,
+        cache_dir=_base_of(cache_dir) if cache_dir is not None else None,
         languages=list(languages),
     )
 
 
 def is_available(language: str) -> bool:
     """Whether ``language``'s grammar is in the cache, checked without any network access."""
-    return language in set(_registry().pack.downloaded_languages())
+    return not missing_grammars((language,))
 
 
 def missing_grammars(languages: Sequence[str]) -> tuple[str, ...]:
-    """Which of ``languages`` have no grammar in the cache. Sorted, and no network access.
+    """Which of ``languages`` lack a recorded installation. Sorted, with no network access.
 
     What ``manicule doctor`` reports — as its ``grammars`` check, which reads this against the
     *configured* cache directory rather than the per-user default, because those differ on
     exactly the deployments that care — and what :func:`prefetch` acts on.
     """
-    present = set(_registry().pack.downloaded_languages())
+    import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra
+
+    # A worker can retain a loaded grammar after its file disappears. A fresh registry
+    # checks the installation records on disk without loading or deleting libraries.
+    present = set(pack.pack_with_config(_config).available_languages())
     return tuple(sorted(language for language in languages if language not in present))
 
 
@@ -781,6 +785,10 @@ def _cached_language(language: str) -> Language:
     import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra
 
     if not is_available(language):
+        if language in _registry().pack.downloaded_languages():
+            # A cache-only load can remove a library without its installation record.
+            # Leave the file intact, especially when it belongs to a read-only bundle.
+            raise GrammarUnusableError(language, "no installation record for this cache")
         raise GrammarUnavailableError(language)
     try:
         return _registry().pack.language_cache_only(language)
