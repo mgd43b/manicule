@@ -24,10 +24,9 @@ and both were reachable by the other design:
   which is what ``missing_grammars`` reports and what the pre-seed asserts afterwards. Two
   answers to that question is how a machine ends up believing it has a grammar it cannot load.
 
-The bundle is still usable *directly* — its library directory is a valid cache directory, and
-a read-only container that never wants a copy can be pointed at it — but nothing here does
-that on its own, because it would make the cache setting depend on where a bundle happened to
-be found.
+A read-only deployment can designate a trusted bundle's ``libs`` directory as the pack's
+default cache root through ``TREE_SITTER_LANGUAGE_PACK_CACHE_DIR``. Setting a custom
+``PackConfig`` path alone requires a separate installation record for every library.
 
 **Everything the bundle records is recorded, not inferred.** The pack release, the platform,
 the file name each language's library actually has, its size and its SHA-256. A bundle that
@@ -90,9 +89,7 @@ MANIFEST_NAME: Final = "grammars.json"
 LIBRARY_DIR_NAME: Final = "libs"
 """Where the grammar libraries sit inside a bundle.
 
-The same name the pack gives its own cache subdirectory, so the directory can be handed
-straight to ``configure(PackConfig(cache_dir=...))`` by a read-only deployment that wants no
-copy at all.
+For direct, read-only use this is the root to name in ``TREE_SITTER_LANGUAGE_PACK_CACHE_DIR``.
 """
 
 SCHEMA_VERSION: Final = 2
@@ -230,12 +227,7 @@ class GrammarBundle:
 
     @property
     def cache_root(self) -> Path:
-        """What to hand the pack so it reads this bundle. Read-only included.
-
-        Unchanged since the bundle format was written, and deliberately: this is the directory
-        a read-only deployment points ``rag.grammar_cache`` at, and moving it would strand every
-        bundle already shipped.
-        """
+        """Root for ``TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`` on a trusted read-only install."""
         return self.root / LIBRARY_DIR_NAME
 
     @property
@@ -313,19 +305,34 @@ class GrammarBundle:
 
         Args:
             languages: Wanted languages, in any order.
-            cache_dir: The pack's configured cache. Created if it does not exist, because an
+            cache_dir: The pack's default library directory. Created if absent because an
                 air-gapped install's cache directory has never been written to.
 
         Returns:
             The languages copied, sorted.
 
         Raises:
-            GrammarBundleError: A library is missing from the bundle directory, or its content
-                does not match the manifest.
+            GrammarBundleError: The destination requires a native installation record, or a
+                library is missing or disagrees with the manifest.
         """
         wanted = sorted(set(languages) & set(self.grammars))
         if not wanted:
             return ()
+        import tree_sitter_language_pack as pack  # noqa: PLC0415 - optional parsing extra
+
+        from manicule.parsers.grammars import CACHE_DIR_ENV  # noqa: PLC0415 - import cycle
+
+        # Only the pack can register a download outside its default root. A file copy
+        # there would appear installed by name and then be rejected at first use.
+        default = Path(pack.pack_with_config().cache_dir())
+        if cache_dir.resolve() != default.resolve():
+            msg = (
+                f"cannot seed offline grammars into {cache_dir}. The grammar pack only "
+                f"accepts offline copies in its default cache ({default}). Remove "
+                f"grammar_cache_dir or set {CACHE_DIR_ENV} to a private, trusted cache "
+                f"root before starting manicule. See docs/parsing.md §8.1.1."
+            )
+            raise GrammarBundleError(msg)
         cache_dir.mkdir(parents=True, exist_ok=True)
         for language in wanted:
             entry = self.grammars[language]
