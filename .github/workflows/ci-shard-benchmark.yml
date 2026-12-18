@@ -1,6 +1,6 @@
 name: CI shard benchmark
 
-# This is intentionally manual: the 21 jobs below measure candidate test-matrix widths on the
+# This is intentionally manual: the 21 jobs below measure ordinary-PR matrix widths on the
 # same GitHub runners as CI, but are not routine pull-request work. Run it after refreshing
 # `.test_durations`, then compare the slowest job and aggregate runner minutes in the Actions UI.
 on:
@@ -86,7 +86,7 @@ jobs:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         run: |
           started=$(date +%s)
-          uv run --python 3.14 pytest \
+          uv run --python 3.14 pytest -m "not recovery_scale" -n auto \
             --splits ${{ matrix.width }} --group ${{ matrix.shard }} \
             --splitting-algorithm least_duration \
             --cov --cov-report=term-missing --durations=25

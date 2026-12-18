@@ -679,7 +679,9 @@ def single_section_identifiers(root: Path = DOCS) -> list[tuple[str, Target]]:
     found: list[tuple[str, Target]] = []
     for term in terms:
         bounded = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])")
-        where = [key for key, text in sections.items() if bounded.search(text)]
+        # A literal occurrence is necessary for the boundary check. Most sections
+        # lack it, so avoid running a lookaround regex over every byte for every term.
+        where = [key for key, text in sections.items() if term in text and bounded.search(text)]
         if len(where) == 1 and where[0][1]:
             found.append((term, where[0]))
     return found

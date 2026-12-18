@@ -36,10 +36,14 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
+from tests.ci_recovery import compact_allowed
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -170,14 +174,13 @@ def test_the_durations_the_split_balances_on_are_committed() -> None:
 
     ``pytest-split`` gives an unmeasured test the average duration, so with no durations at all
     every test looks identical and the split degrades to equal *test counts*. For this suite
-    that is close to the worst available answer: the 25 slowest tests are roughly half the run
-    time, so one shard inherits the parser corpus round-trips and the other two finish early.
+    the large recovery cases can dominate whichever shard happens to receive them.
     Nothing fails, CI just quietly goes back to being as slow as the slowest third.
     """
     assert DURATIONS.is_file(), (
         f"{DURATIONS.name} is missing. The test job balances its shards on it; without it the "
         f"split falls back to equal test counts, which for this suite means one shard gets the "
-        f"parser corpus and the sharding buys nothing. Regenerate it with "
+        f"largest recoveries and the sharding buys nothing. Regenerate it with "
         f"`uv run pytest --store-durations`"
     )
 
@@ -195,3 +198,118 @@ def test_the_durations_the_split_balances_on_are_committed() -> None:
     assert all(isinstance(seconds, (int, float)) for seconds in recorded.values()), (
         f"{DURATIONS.name} has non-numeric durations in it"
     )
+
+
+def test_recovery_scope_compares_whole_trees_and_defaults_to_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the actual workflow script with Git trees, including a rename out of storage."""
+    job = _workflow()["jobs"]["test-scope"]
+    checkout, step = job["steps"]
+    assert checkout["with"]["fetch-depth"] >= 2
+    assert step["env"]["BASE"] == "${{ github.event.pull_request.base.sha || github.event.before }}"
+    assert job["outputs"]["compact"] == "${{ steps.scope.outputs.compact }}"
+    assert step["id"] == "scope"
+    assert step["run"] == "python3 tests/ci_recovery.py"
+    monkeypatch.chdir(tmp_path)
+    git = shutil.which("git")
+    assert git
+
+    def run(*args: str) -> str:
+        return subprocess.run(  # noqa: S603 - fixture repository and fixed commands
+            [git, *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    run("init", "--quiet")
+    empty = run("write-tree")
+
+    def tree(path: str) -> str:
+        run("read-tree", "--empty")
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("same content\n")
+        run("add", "--force", path)
+        return run("write-tree")
+
+    def dependencies(version: str, tool: str, transitive: str) -> str:
+        run("read-tree", "--empty")
+        Path("pyproject.toml").write_text(
+            f'[project]\nversion = "{version}"\n[tool.uv]\n[tool.pytest]\n[tool.coverage]\n'
+        )
+        Path("uv.lock").write_text(f"""
+            [[package]]
+            name = "manicule"
+            version = "{version}"
+            dependencies = []
+            [package.optional-dependencies]
+            ingest = []
+            connectors = []
+            storage = [{{ name = "sqlalchemy" }}]
+            [[package]]
+            name = "sqlalchemy"
+            dependencies = [{{ name = "greenlet" }}]
+            [[package]]
+            name = "greenlet"
+            version = "{transitive}"
+            [[package]]
+            name = "ruff"
+            version = "{tool}"
+        """)
+        run("add", "uv.lock", "pyproject.toml")
+        return run("write-tree")
+
+    original = dependencies("1", "1", "1")
+    assert compact_allowed(original, dependencies("2", "1", "1"))
+    assert compact_allowed(original, dependencies("1", "2", "1"))
+    assert not compact_allowed(original, dependencies("1", "1", "2"))
+
+    docs = tree("docs/notes.md")
+    assert compact_allowed(empty, docs)
+    assert compact_allowed(empty, tree("src/manicule/retrieval/lexical.py"))
+    assert not compact_allowed("", docs)
+    assert not compact_allowed("0" * 40, docs)
+    for path in (
+        "src/manicule/storage/migrations/versions/change.py",
+        "src/manicule/ingest/pipeline.py",
+        "src/manicule/app/served.py",
+        "src/manicule/core/acquisition.py",
+        "src/manicule/connectors/filesystem.py",
+        "tests/ingest/test_storage_integration.py",
+        "tests/test_storage_acquisition.py",
+        "tests/conftest.py",
+        ".github/workflows/ci.yml",
+        "tests/ci_recovery.py",
+        "uv.lock",
+    ):
+        sensitive = tree(path)
+        assert not compact_allowed(empty, sensitive), path
+        assert not compact_allowed(sensitive, docs), path
+
+
+def test_recovery_selection_reaches_every_required_shard_and_the_nightly_run() -> None:
+    from ruamel.yaml import YAML  # noqa: PLC0415
+
+    job = suite_job()
+    assert job["needs"] == "test-scope"
+    assert job["if"] == "${{ !cancelled() }}"
+    assert job["name"] == "test (${{ matrix.python }}, shard ${{ matrix.shard }})"
+    assert job["strategy"]["matrix"] == {"python": ["3.14"], "shard": [1, 2, 3]}
+    assert flag(split_command(), "-m") == "$TEST_MARKERS"
+    step = next(step for step in job["steps"] if "--splits" in step.get("run", ""))
+    assert step["env"]["TEST_MARKERS"] == (
+        "${{ needs.test-scope.result == 'success' && needs.test-scope.outputs.compact == 'true' "
+        "&& 'not recovery_scale' || '' }}"
+    )
+
+    nightly = WORKFLOW.with_name("recovery-qualification.yml")
+    workflow = cast(
+        "dict[str, Any]",
+        YAML(typ="safe").load(nightly.read_text()),  # pyright: ignore[reportUnknownMemberType] - untyped YAML loader
+    )
+    assert workflow["on"]["schedule"]
+    assert "workflow_dispatch" in workflow["on"]
+    steps = workflow["jobs"]["recovery"]["steps"]
+    command = shlex.split(next(step["run"] for step in steps if "pytest" in step.get("run", "")))
+    assert flag(command, "-m") == "recovery_scale"
+    assert "tests/ingest/test_storage_integration.py" in command
+    assert "--splits" not in command

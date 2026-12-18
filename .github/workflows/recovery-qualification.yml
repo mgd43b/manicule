@@ -1,0 +1,30 @@
+name: Recovery qualification
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.14"
+      - run: uv sync --all-groups --all-extras
+      - name: Exercise full-scale recovery and offline rebuild
+        run: >-
+          uv run pytest -m recovery_scale tests/ingest/test_storage_integration.py
+          -n 2 --durations=10

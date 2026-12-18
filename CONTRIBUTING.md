@@ -108,6 +108,28 @@ MANICULE_VOCABULARY_BUNDLE=/path/to/vocabularies uv run python -c \
 It is not a `MANICULE_` variable, and that is deliberate — the test environment clears that
 whole namespace before each test, so a switch living inside it is deleted before it is read.
 
+### Recovery coverage
+
+Every PR exercises both outcomes of source-deletion recovery with eight fetch workers,
+with and without concurrent status requests. The 130-record cases cross two full journal
+pages and leave a partial page. The 100-document cursor case still drains ten pages,
+checks the watermark with indexing paused, recovers a crashed re-embed and rebuilds
+offline. The deterministic eight-writer barrier and busy-retry tests run on every change.
+
+The three required shards also run the original two 8,001-record recoveries and the
+1,000-document cursor case for changes to storage, ingest, related dependencies, serving,
+fixtures or CI. The `test-scope` job runs `tests/ci_recovery.py` once for all shards.
+For dependency changes it compares the locked core, storage, ingest, connector and pytest
+dependency trees. A release version bump or an unrelated tool update can stay compact.
+An unavailable comparison selects the full suite. The **Recovery qualification** workflow
+runs the three large cases nightly and on demand. Local pytest and the monthly duration
+refresh include every size by default.
+
+```bash
+uv run pytest -m 'not recovery_scale'  # ordinary PR
+uv run pytest -m recovery_scale tests/ingest/test_storage_integration.py -n 2
+```
+
 ### `.test_durations`, and when it needs regenerating
 
 **You do not normally have to.** `.github/workflows/refresh-test-durations.yml` re-measures it on
@@ -149,9 +171,9 @@ suite and reports green.
 
 Refreshing `.test_durations` tells `pytest-split` how to balance the suite; it does not tell us
 how many GitHub runners make the pull-request critical path shortest. Run the manual **CI shard
-benchmark** workflow after a refresh to measure the complete Python 3.14 test job at widths 3,
+benchmark** workflow after a refresh to measure the ordinary Python 3.14 PR test job at widths 3,
 4, 6, and 8. It uses the same dependency sync, grammar/vocabulary pre-seeding, coverage, and
-least-duration split as ordinary CI, so its job durations are comparable rather than optimistic
+least-duration split, marker selection and worker count as ordinary CI, so its job durations are comparable rather than optimistic
 local stopwatches.
 
 For each width, compare the slowest job's total time (the PR wait) and the sum of all job times
