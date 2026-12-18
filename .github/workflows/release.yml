@@ -706,7 +706,7 @@ jobs:
       # moves it.
       #
       # That matters because `workflow_dispatch` exists to re-run a release, and a rebuild is never
-      # byte-identical: a newer `python:3.14-slim-bookworm` base, differently resolved wheels, a
+      # byte-identical: a newer `python:3.14-slim-trixie` base, differently resolved wheels, a
       # different digest. Silently replacing a published `0.1.16` would break the one promise a
       # version tag makes, and docs/deployment.md §5 makes that promise in as many words.
       #

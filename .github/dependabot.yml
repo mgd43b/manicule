@@ -337,7 +337,7 @@ updates:
   # case, that re-staling on a CPython patch would invalidate a corpus for a change CPython's own
   # policy says does not exist. A *minor* bump is exactly what it does catch.
   #
-  # And 3.14 → 3.15 is the only thing Dependabot will ever raise for `python:3.14-slim-bookworm`,
+  # And 3.14 → 3.15 is the only thing Dependabot will ever raise for `python:3.14-slim-trixie`,
   # because a minor tag already floats to the newest patch on its own. So the one pull request this
   # produces for that image is, by construction, the one that stales every glossary detection in
   # the corpus. Accepting it means `manicule document reindex --stale-glossary`, which recomputes
@@ -366,7 +366,7 @@ updates:
     # on that ordering alone.
     groups:
       # The interpreter, for the glossary-fingerprint reason above. `python` is the dependency name
-      # Dependabot derives from `FROM python:3.14-slim-bookworm`.
+      # Dependabot derives from `FROM python:3.14-slim-trixie`.
       index-affecting-glossary:
         patterns:
           - "python"
