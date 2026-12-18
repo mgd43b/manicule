@@ -1885,12 +1885,20 @@ async def test_cancellation_after_page_commit_does_not_request_the_next_cursor(
     assert durable.enumeration_completed_at is None
 
 
+@pytest.mark.parametrize(
+    "documents",
+    [
+        pytest.param(100, id="compact"),
+        pytest.param(1_000, marks=pytest.mark.recovery_scale, id="thousand"),
+    ],
+)
 async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_cursor(  # noqa: PLR0915 - one end-to-end evidence record
     store: SqliteDocStore,
     engine: AsyncEngine,
     data_dir: Path,
+    documents: int,
 ) -> None:
-    """The 1,000-document/500 ms acceptance cursor is drained before derivation.
+    """The 500 ms acceptance cursor is drained before derivation.
 
     Ten synthetic page responses each take 19 ms on a manual clock, below the 500 ms cursor
     lifetime. Journal pages and both in-memory hand-offs are smaller than the corpus. The model
@@ -1923,10 +1931,10 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
     connector = fakes.ExpiringCursorConnector(
         {
             f"synthetic-doc-{number:04d}": f"public synthetic line {number}"
-            for number in range(1_000)
+            for number in range(documents)
         },
         clock=clock,
-        page_size=100,
+        page_size=documents // 10,
         cursor_lifetime_seconds=0.5,
         response_seconds=0.019,
     )
@@ -1936,8 +1944,8 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
         await connector.enumeration_completed.wait()
         # **Sixty seconds was a budget calibrated on the wrong machine.** This gate does not open
         # until a document has crossed the whole pipeline, and on the durable path every one of
-        # the 1,000 documents is acquired before indexing starts — so the wait is behind 1,000
-        # fetches and their retention, not behind one. Measured from `enumeration_completed` to
+        # the 1,000 documents in the large case is acquired before indexing starts, so the wait
+        # is behind 1,000 fetches and their retention. Measured from `enumeration_completed` to
         # the first arrival: 14.2s on a 16-core developer machine. Against a 60s budget that is
         # a 4x margin, and CI's two-core runners are more than 4x slower at exactly this shape
         # of work. It failed there, reporting zero arrivals.
@@ -1951,7 +1959,7 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
 
         durable = await store.latest_unsettled_acquisition_run(connector.name)
         assert durable is not None
-        assert durable.discovered_count == 1_000
+        assert durable.discovered_count == documents
         assert durable.enumeration_completed_at is not None
         assert durable.candidate_watermark == connector.watermark
         assert connector.pages_requested == 10
@@ -1972,11 +1980,11 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
 
     assert report.error_type == ""
     assert report.enumeration_completed
-    assert report.indexed == 1_000
-    assert len(indexed) == 1_000
-    assert await store.count_chunks() == 1_000
-    assert await vectors.count() == 1_000
-    assert len(connector.fetches) == source_calls_before_derivation == 1_000
+    assert report.indexed == documents
+    assert len(indexed) == documents
+    assert await store.count_chunks() == documents
+    assert await vectors.count() == documents
+    assert len(connector.fetches) == source_calls_before_derivation == documents
     assert report.watermark_advanced
     assert await store.get_watermark(connector.name) == connector.watermark
     assert report.stages.fetch_queue.capacity == 2
@@ -2000,9 +2008,9 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
     initial_publications = {
         publication_id: rows for publication_id, rows in vectors.publications.items() if rows
     }
-    assert sum(len(rows) for rows in initial_publications.values()) == 1_000
+    assert sum(len(rows) for rows in initial_publications.values()) == documents
 
-    live_documents = await store.list_documents(limit=1_000)
+    live_documents = await store.list_documents(limit=documents)
     corpus_rows = [
         (document, await store.document_chunks(document.id)) for document in live_documents
     ]
@@ -2024,9 +2032,9 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
         target_batch_tokens=64,
         chunks_per_second=2_000,
     )
-    assert reembed.commitment.plan.documents == 1_000
-    assert reembed.commitment.plan.chunks == 1_000
-    assert reembed.commitment.plan.estimated_seconds == pytest.approx(0.5)
+    assert reembed.commitment.plan.documents == documents
+    assert reembed.commitment.plan.chunks == documents
+    assert reembed.commitment.plan.estimated_seconds == pytest.approx(documents / 2_000)
 
     authority.fail_chunk_checkpoint_once = True
     with pytest.raises(OSError, match="chunk checkpoint crash"):
@@ -2066,14 +2074,14 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
     old_index_rows: list[fakes.VectorRow] = []
     for publication_id, rows in initial_publications.items():
         old_index_rows.extend(await vectors.retrieve_publication(publication_id, tuple(rows)))
-    assert len(old_index_rows) == 1_000
+    assert len(old_index_rows) == documents
     authority.release_upsert.set()
     reembedded = await resume_task
     second_rows = authority.rows[reembedded.shadow_generation_id or ""]
     assert reembedded.state is ReembedState.PUBLISHED
-    assert reembedded.chunks_completed == 1_000
-    assert len(second_rows) == 1_000
-    assert len({stored.chunk.id for stored, _, _ in second_rows.values()}) == 1_000
+    assert reembedded.chunks_completed == documents
+    assert len(second_rows) == documents
+    assert len({stored.chunk.id for stored, _, _ in second_rows.values()}) == documents
     assert set(authority.live_during_upsert) == {"live-old"}
     assert authority.live.generation_id == reembedded.shadow_generation_id
     assert parser.calls == parser_calls_before_reembed
@@ -2082,7 +2090,7 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
     assert vectors.retrieval_probes == len(initial_publications)
 
     reset = await store.reset_derived()
-    assert reset.snapshot_items == 1_000
+    assert reset.snapshot_items == documents
     assert await store.count_chunks() == 0
 
     installed_parse = parse_fingerprint("plaintext")
@@ -2133,30 +2141,32 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
     rebuilt = await rebuilder.run(durable.id, target, owner="synthetic-rebuild")
 
     assert plan.runnable
-    assert plan.documents == 1_000
+    assert plan.documents == documents
     assert rebuilt.state is RebuildState.PUBLISHED
-    assert rebuilt.documents_built == 1_000
-    assert rebuilt.chunks_built == 1_000
+    assert rebuilt.documents_built == documents
+    assert rebuilt.chunks_built == documents
     assert len(connector.fetches) == source_calls_before_rebuild
-    assert await store.count_documents() == 1_000
-    assert await store.count_chunks() == 1_000
+    assert await store.count_documents() == documents
+    assert await store.count_chunks() == documents
     live_vector_count = await vectors.publication_row_count(rebuilt.vector_publication_id)
-    rebuilt_documents = await store.list_documents(limit=1_000)
+    rebuilt_documents = await store.list_documents(limit=documents)
     rebuilt_chunk_ids = {
         chunk.id
         for document in rebuilt_documents
         for chunk in await store.document_chunks(document.id)
     }
-    assert live_vector_count == 1_000
-    assert await vectors.count() == 2_000, "the old publication remains readable until cleanup"
+    assert live_vector_count == documents
+    assert await vectors.count() == 2 * documents, (
+        "the old publication remains readable until cleanup"
+    )
     retained_old_rows: list[fakes.VectorRow] = []
     for publication_id, rows in initial_publications.items():
         retained_old_rows.extend(await vectors.retrieve_publication(publication_id, tuple(rows)))
-    assert len(retained_old_rows) == 1_000
+    assert len(retained_old_rows) == documents
     observed_process_peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     assert observed_process_peak_rss > 0
     evidence = {
-        "documents": 1_000,
+        "documents": documents,
         "cursor_lifetime_seconds": 0.5,
         "enumeration_seconds": enumeration_seconds,
         "maximum_cursor_age_seconds": connector.maximum_cursor_age_seconds,
@@ -2207,14 +2217,14 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
         "snapshot_completeness": report.snapshot_completeness,
     }
     assert evidence == {
-        "documents": 1_000,
+        "documents": documents,
         "cursor_lifetime_seconds": 0.5,
         "enumeration_seconds": pytest.approx(0.19),
         "maximum_cursor_age_seconds": 0,
-        "journal_records_per_virtual_second": pytest.approx(1_000 / 0.19),
-        "journal_peak_backlog_items": 1_000,
-        "journal_records": 1_000,
-        "new_body_requests": 1_000,
+        "journal_records_per_virtual_second": pytest.approx(documents / 0.19),
+        "journal_peak_backlog_items": documents,
+        "journal_records": documents,
+        "new_body_requests": documents,
         "changed_body_requests": 0,
         "reused_body_requests": 0,
         "failed_body_requests": 0,
@@ -2235,23 +2245,23 @@ async def test_durable_enumeration_finishes_before_slow_indexing_can_age_a_curso
         "rebuild_memory_bound_bytes": 64 * 1024 * 1024,
         "rebuild_temp_disk_bound_bytes": 64 * 1024 * 1024,
         "source_calls_during_derivation": 0,
-        "unique_source_documents": 1_000,
-        "unique_source_blobs": 1_000,
-        "unique_live_documents": 1_000,
-        "unique_live_chunks": 1_000,
-        "unique_vectors": 1_000,
-        "offline_rebuild_documents": 1_000,
+        "unique_source_documents": documents,
+        "unique_source_blobs": documents,
+        "unique_live_documents": documents,
+        "unique_live_chunks": documents,
+        "unique_vectors": documents,
+        "offline_rebuild_documents": documents,
         "source_calls_during_rebuild": 0,
-        "parser_calls_during_local_snapshot_rebuild": 1_000,
+        "parser_calls_during_local_snapshot_rebuild": documents,
         "source_calls_during_second_model": 0,
         "parser_calls_during_second_model": 0,
-        "second_model_vectors": 1_000,
+        "second_model_vectors": documents,
         "crash_checkpoint_rows": 1,
         "crash_checkpoint_state": "building",
-        "old_index_reads_before_flip": 1_000,
-        "old_publication_reads_after_flip": 1_000,
+        "old_index_reads_before_flip": documents,
+        "old_publication_reads_after_flip": documents,
         "publication_transactions_observed": 1,
-        "publication_pointer_transitions": 1_000,
+        "publication_pointer_transitions": documents,
         "second_model_published": True,
         "published_generation": True,
         "watermark_committed": True,
@@ -4768,8 +4778,26 @@ async def _journal_record_count(store: SqliteDocStore, connector_name: str) -> i
 @pytest.mark.parametrize(
     ("documents", "remove_missing_identity", "poll_status"),
     [
-        pytest.param(8_001, True, True, id="eight-thousand-reuses-with-polling"),
-        pytest.param(8_001, False, False, id="eight-thousand-still-missing-without-polling"),
+        # Two full 64-record journal pages, one more survivor and a missing item.
+        # Vary polling independently of the outcome on every PR.
+        pytest.param(130, True, True, id="reconciled-with-polling"),
+        pytest.param(130, True, False, id="reconciled-without-polling"),
+        pytest.param(130, False, True, id="still-missing-with-polling"),
+        pytest.param(130, False, False, id="still-missing-without-polling"),
+        pytest.param(
+            8_001,
+            True,
+            True,
+            marks=pytest.mark.recovery_scale,
+            id="eight-thousand-reuses-with-polling",
+        ),
+        pytest.param(
+            8_001,
+            False,
+            False,
+            marks=pytest.mark.recovery_scale,
+            id="eight-thousand-still-missing-without-polling",
+        ),
     ],
 )
 async def test_served_source_deletion_recovery_reuses_exact_evidence_and_keeps_server_healthy(  # noqa: PLR0915, PLR0917 - end-to-end acceptance matrix
@@ -4782,7 +4810,7 @@ async def test_served_source_deletion_recovery_reuses_exact_evidence_and_keeps_s
     remove_missing_identity: bool,
     poll_status: bool,
 ) -> None:
-    """The large recovery and its next connector cross the real control socket."""
+    """Recovery and the next connector both cross the real control socket."""
 
     class RecoveringConnector(fakes.DictConnector):
         def __init__(self) -> None:

@@ -54,6 +54,7 @@ from tests.benchmarks.lexical_questions import (
     round_three_latency,
     run_docs,
     run_threads,
+    single_section_identifiers,
     summarize,
     time_at_scale,
     two_word_questions,
@@ -205,6 +206,21 @@ def test_a_narrowed_run_times_only_the_variants_it_names() -> None:
         [("token rotation", "Auth")], {"prose": ["token"]}, size=20, variants=["and"]
     )
     assert set(timings) == {("and", "prose")}
+
+
+def test_identifiers_need_exact_boundaries_and_one_numbered_section(tmp_path: Path) -> None:
+    page = tmp_path / "example.md"
+    page.write_text(
+        "also_here\n# 1 First\n`also_here` `unique_key` `nested.value_id` `in_both`\n"
+        "# 2 Next\nin_both prefix_unique_key unique_key2 nestedXvalue_id\n"
+    )
+    assert single_section_identifiers(tmp_path) == [
+        ("nested.value_id", ("example.md", "1")),
+        ("unique_key", ("example.md", "1")),
+    ]
+    with page.open("a") as edited:
+        edited.write("unique_key\n")
+    assert single_section_identifiers(tmp_path) == [("nested.value_id", ("example.md", "1"))]
 
 
 def test_every_two_word_question_has_two_content_words_and_round_twos_target() -> None:
