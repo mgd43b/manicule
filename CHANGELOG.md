@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.39](https://github.com/mgd43b/manicule/compare/v0.2.38...v0.2.39) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** bump tree-sitter-language-pack from 2.1.1 to 2.2.0 in the index-affecting-extraction group across 1 directory ([#607](https://github.com/mgd43b/manicule/issues/607)) ([fad5794](https://github.com/mgd43b/manicule/commit/fad57948ee0509b64072fffab0dfb95b7c0e816d))
+
+
+### Performance Improvements
+
+* **storage:** check large FTS scopes before reading chunk payloads ([#620](https://github.com/mgd43b/manicule/issues/620)) ([37bb843](https://github.com/mgd43b/manicule/commit/37bb84301c887a5ba3bd74b710585ef75920f52e))
+
 ## [0.2.38](https://github.com/mgd43b/manicule/compare/v0.2.37...v0.2.38) (2026-12-18)
 
 
