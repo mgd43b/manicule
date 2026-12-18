@@ -14,14 +14,14 @@ every recorded evaluation result. Expansion does not need it widened: what it pr
 first. A stage that took one query and searched two would be a stage whose output could not be
 replayed from its input.
 
-The second run costs a second pass of the whole pipeline, and it is paid only when an alias
-actually fires — which requires the query to name a glossary term as a whole token and to
-satisfy the over-expansion rules in :mod:`manicule.retrieval.expansion`.
+The second pass runs only when an alias fires. The store can reuse a lexical ranking
+when both forms compile to the same match, while the dense leg and fusion run afresh.
 """
 
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -48,6 +48,7 @@ from manicule.retrieval.expansion import (
     resolve_expansion,
 )
 from manicule.retrieval.hydration import visible_documents
+from manicule.retrieval.ports import SupportsLexicalReuse
 from manicule.retrieval.prefilter import join_filter
 from manicule.retrieval.profile import retrieval_depth
 from manicule.retrieval.router import QueryRouter, Routing, UtilityKind
@@ -263,11 +264,20 @@ class Retriever:
         # assembly is not a stage and runs after the last one, and its report belongs to the
         # same run. The runner reuses an ambient frame when it finds one.
         with tracing.installed() as frame:
-            run = await self._runner.run(query)
+            reuse = (
+                self._docstore.reuse_lexical(query.text, expansion.expanded)
+                if expansion.fired and isinstance(self._docstore, SupportsLexicalReuse)
+                else nullcontext()
+            )
+            with reuse:
+                run = await self._runner.run(query)
+                expanded_run = (
+                    await self._runner.run(_reworded(query, expansion.expanded))
+                    if expansion.fired
+                    else None
+                )
             candidates = run.candidates
-            second: list[Candidate] = []
-            if expansion.fired:
-                second = (await self._runner.run(_reworded(query, expansion.expanded))).candidates
+            second = expanded_run.candidates if expanded_run is not None else []
             promoted, from_store = await self._definitions(query, expansion, candidates, second)
             if expansion.fired or promoted:
                 # The merged list is no longer than a single run's would have been. Expansion
@@ -314,8 +324,11 @@ class Retriever:
                 cached=False,
                 total_ms=(time.perf_counter() - started) * 1000.0,
                 stages=run.spans,
+                expanded_stages=expanded_run.spans if expanded_run is not None else (),
                 assembly=assembly,
-                glossary=self._report(expansion, promoted, from_store, second_pass=bool(second)),
+                glossary=self._report(
+                    expansion, promoted, from_store, second_pass=expanded_run is not None
+                ),
                 incomparable=tuple(dict.fromkeys(incomparable)),
             ),
             routing=routing,

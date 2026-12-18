@@ -27,7 +27,7 @@ from manicule.core.errors import UnknownEntityError
 from manicule.core.organization import ChunkEdge, ChunkRelationType
 from manicule.storage import models
 from manicule.storage.engine import admitted_writer
-from manicule.storage.scoped import WorkspaceScoped
+from manicule.storage.scoped import WorkspaceScoped, after_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -179,7 +179,7 @@ class RelationsMixin(WorkspaceScoped):
                     .join(models.Document, models.Document.id == models.Chunk.document_id)
                     .where(
                         models.Chunk.id.in_(wanted),
-                        models.Document.workspace_id == self._workspace_id,
+                        after_lookup(models.Document.workspace_id) == self._workspace_id,
                         models.Document.deleted_at.is_(None),
                     )
                 )

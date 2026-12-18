@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 from manicule.core.retrieval import Filter
+from manicule.retrieval.ports import SupportsMatchingDocumentIds
 from manicule.retrieval.trace import Regime
 
 if TYPE_CHECKING:
@@ -154,8 +155,11 @@ async def resolve(
             regime=Regime.UNRESOLVED,
         )
 
-    documents = await docstore.list_documents(join, limit=prefilter_id_limit + 1)
-    resolved = [document.id for document in documents]
+    if isinstance(docstore, SupportsMatchingDocumentIds):
+        resolved = await docstore.matching_document_ids(join, limit=prefilter_id_limit + 1)
+    else:
+        documents = await docstore.list_documents(join, limit=prefilter_id_limit + 1)
+        resolved = [document.id for document in documents]
 
     if not resolved:
         # Step 3. The one that has to be written down.

@@ -7,7 +7,7 @@ Four statements are timed on the same questions and the same restrictions:
 - ``today`` is ``SEARCH_SQL`` as released, with a list of document ids or sources written as
   plain column tests. SQLite then runs one seek per listed id, or one scan of the source, for
   every chunk the match finds.
-- ``direct`` is that statement with those two tests written ``+d.id`` and ``+d.source``, which
+- ``direct`` writes those two tests as ``+c.document_id`` and ``+d.source``, which
   is how :func:`~manicule.storage.docstore.lexical_predicates` writes them now.
 - ``ranked`` is ``SEARCH_SQL_RANKED``: ``ORDER BY chunks_fts.rank``, which FTS5 can hand back in
   order without the temporary B-tree ``ORDER BY bm25()`` needs.
@@ -117,8 +117,7 @@ FIRST = Variant("doc-first", LexicalPlan.DOCUMENT_FIRST, "driving")
 VARIANTS = (TODAY, DIRECT, RANKED, FIRST)
 """``today`` is the statement as released: ``SEARCH_SQL`` with ``d.id`` and ``d.source`` written as
 plain column tests. ``direct`` is the same statement with those two written so SQLite cannot seek
-on them (``+d.id``), which is how the store now runs it; ``ranked`` and ``doc-first`` are the other
-two statements."""
+on them (``+c.document_id``). ``ranked`` and ``doc-first`` are the other two statements."""
 BY_PLAN = {variant.plan: variant for variant in VARIANTS[1:]}
 
 TEMPLATES = {
@@ -503,7 +502,7 @@ def statement_for(variant: Variant, shape: Shape) -> tuple[str, dict[str, Any]]:
     predicates = lexical_predicates(shape.workspace, shape.filter)
     text = predicates.text(TEMPLATES[variant.plan], document_first=variant.spelling == "driving")
     if variant.spelling == "as-was":
-        text = text.replace("AND +d.", "AND d.")
+        text = text.replace("AND +c.document_id IN", "AND d.id IN").replace("AND +d.", "AND d.")
     params: dict[str, Any] = {
         "match": escape_match_query(shape.text),
         "limit": shape.limit,
@@ -769,6 +768,7 @@ def released() -> Generator[None]:
     written as plain columns, and no probe."""
     chooser = docstore_module.choose_lexical_plan
     probe = docstore_module.needs_scope_probe
+    rowids = docstore_module.MAX_ROWID_DOCUMENTS
     plain = docstore_module._FILTERS_NOT_TO_SEEK_ON  # pyright: ignore[reportPrivateUsage]
 
     def always_direct(**_facts: Any) -> LexicalPlan:
@@ -779,12 +779,14 @@ def released() -> Generator[None]:
 
     docstore_module.choose_lexical_plan = always_direct
     docstore_module.needs_scope_probe = never_probe
+    docstore_module.MAX_ROWID_DOCUMENTS = 0
     docstore_module._FILTERS_NOT_TO_SEEK_ON = frozenset()  # pyright: ignore[reportPrivateUsage]
     try:
         yield
     finally:
         docstore_module.choose_lexical_plan = chooser
         docstore_module.needs_scope_probe = probe
+        docstore_module.MAX_ROWID_DOCUMENTS = rowids
         docstore_module._FILTERS_NOT_TO_SEEK_ON = plain  # pyright: ignore[reportPrivateUsage]
 
 

@@ -486,7 +486,12 @@ def _statement(
     tests, the way every release before this one ran it: the baseline the others are held to.
     """
     if as_released:
-        statement = text(prefix + predicates.text(SEARCH_SQL).replace("AND +d.", "AND d."))
+        statement = text(
+            prefix
+            + predicates.text(SEARCH_SQL)
+            .replace("AND +c.document_id IN", "AND d.id IN")
+            .replace("AND +d.", "AND d.")
+        )
         if predicates.timestamps:
             statement = statement.bindparams(
                 *(bindparam(name, type_=UtcDateTime()) for name in predicates.timestamps)
@@ -1054,7 +1059,7 @@ async def test_the_id_and_source_tests_are_written_so_a_statement_never_costs_mo
     params: dict[str, Any] = {"match": escape_match_query("alpha beta"), "limit": 50}
     params |= predicates.params
     built = predicates.text(TEMPLATES[plan])
-    plain = built.replace("AND +d.", "AND d.")
+    plain = built.replace("AND +c.document_id IN", "AND d.id IN").replace("AND +d.", "AND d.")
     anchored = plain.replace("AND d.id IN", "AND +d.id IN").replace(
         "AND d.source IN", "AND +d.source IN"
     )

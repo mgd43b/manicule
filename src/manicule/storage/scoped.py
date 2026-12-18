@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import CompoundSelect, Delete, Insert, Select, Table, Update, event, select, text
+from sqlalchemy.sql.expression import UnaryExpression
+from sqlalchemy.sql.operators import custom_op
 
 from manicule.core.errors import ManiculeError, UnknownEntityError
 from manicule.storage import models
@@ -26,9 +28,10 @@ from manicule.storage.engine import session_factory
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import Connection, Engine
+    from sqlalchemy import ColumnElement, Connection, Engine
     from sqlalchemy.engine.interfaces import ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+    from sqlalchemy.orm import InstrumentedAttribute
     from sqlalchemy.pool import ConnectionPoolEntry
 
     from manicule.core.retrieval import Filter
@@ -235,6 +238,17 @@ def _cannot_change_a_ranking(context: ExecutionContext | None) -> bool:
     return False
 
 
+def after_lookup[T](column: InstrumentedAttribute[T]) -> UnaryExpression[T]:
+    """Keep a secondary condition from displacing a primary-key lookup in SQLite.
+
+    Unary plus leaves the value intact but disqualifies the column as a seek key.
+    Only use it for like-typed comparisons, since the expression loses affinity.
+    """
+    return UnaryExpression(
+        column.__clause_element__(), operator=custom_op[T]("+"), type_=column.type
+    )
+
+
 class WorkspaceScoped:
     """Shared construction and tenancy guards for the SQLite store's several surfaces.
 
@@ -330,6 +344,33 @@ class WorkspaceScoped:
                 )
 
     # --- tenancy guards ---------------------------------------------------------------------
+
+    def _live_document_conditions(self, scope: Filter | None) -> list[ColumnElement[bool]]:
+        """One document predicate for listing, dense prefiltering and glossary lookup."""
+        conditions: list[ColumnElement[bool]] = [
+            models.Document.workspace_id == self._workspace_id,
+            models.Document.deleted_at.is_(None),
+        ]
+        if scope is None:
+            return conditions
+        if scope.sources:
+            source = models.Document.source
+            column = after_lookup(source) if scope.document_ids else source
+            conditions.append(column.in_(scope.sources))
+        if scope.document_ids:
+            conditions.append(models.Document.id.in_(scope.document_ids))
+        if scope.media_types:
+            conditions.append(models.Document.media_type.in_(scope.media_types))
+        if scope.updated_after is not None:
+            conditions.append(models.Document.updated_at > scope.updated_after)
+        if scope.updated_before is not None:
+            conditions.append(models.Document.updated_at < scope.updated_before)
+        if scope.readers is not None:
+            # ReadersMixin itself depends on WorkspaceScoped.
+            from manicule.storage.readers import readable  # noqa: PLC0415
+
+            conditions.append(readable(scope.readers))
+        return conditions
 
     def _require_honorable(
         self,
@@ -451,4 +492,5 @@ __all__ = [
     "NON_CORPUS_TABLES",
     "CrossWorkspaceCollisionError",
     "WorkspaceScoped",
+    "after_lookup",
 ]

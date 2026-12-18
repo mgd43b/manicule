@@ -167,7 +167,7 @@ def test_today_is_the_statement_as_released_and_the_others_are_not(corpus: Corpu
     first, _ = statement_for(FIRST, shape)
 
     assert "AND d.id IN" in today
-    assert "AND +d.id IN" in anchored
+    assert "AND +c.document_id IN" in anchored
     assert "AND d.id IN" in first
     assert "ORDER BY chunks_fts.rank" in statement_for(RANKED, shape)[0]
 
