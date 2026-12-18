@@ -43,7 +43,7 @@
 # manicule importable so that what is fetched is decided by manicule's own code rather than by
 # a list copied into this file and left to drift.
 
-FROM ghcr.io/astral-sh/uv:0.13.15 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 # The language pack 2.1.1 wheels require glibc >= 2.38. Bookworm has 2.36, so uv
 # attempts a source build there. Keep the builder and runtime on the same libc.
 FROM python:3.14-slim-trixie AS deps
