@@ -8,7 +8,9 @@ import hashlib
 import os
 import signal
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -46,18 +48,33 @@ class _Publication(RouteInventory[_ArtifactDeclaration]):
     commit: str
 
 
+async def _offload[Result](operation: Callable[[], Result]) -> Result:
+    """Join the filesystem worker before releasing its directory or descriptor."""
+    work = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
+        raise
+
+
+def _write_blob(target: Path, body: bytes, *, executable: bool) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as output:
+        output.write(body)
+    if executable:
+        target.chmod(0o700)
+
+
 async def _checkout(reader: PinnedGitReader, root: Path) -> None:
     """Export the exact blobs, with no Git metadata, filters, hooks or mutable worktree."""
     for entry in reader.entries:
         if not entry.ordinary_blob:
             raise GitSourceError("site preparation requires ordinary files in the checkout")
-        target = root / entry.path
-        target.parent.mkdir(parents=True, exist_ok=True)
         body = await reader.read_entry(entry)
-        with target.open("xb") as output:
-            output.write(body)
-        if entry.mode == "100755":
-            target.chmod(0o700)
+        await _offload(
+            partial(_write_blob, root / entry.path, body, executable=entry.mode == "100755")
+        )
 
 
 async def _run(config: GitSitePreparation, checkout: Path, stage: Path, commit: str) -> None:
@@ -140,8 +157,9 @@ async def prepare_site(
     config: GitSitePreparation, reader: PinnedGitReader, *, max_bytes: int | None
 ) -> tuple[RenderedPage, ...]:
     """Return only validated bytes, independent of any subsequent filesystem changes."""
-    with TemporaryDirectory(prefix="manicule-site-") as temp:
-        root = Path(temp)
+    temp = TemporaryDirectory(prefix="manicule-site-")
+    try:
+        root = Path(temp.name)
         checkout, stage = root / "checkout", root / "output"
         checkout.mkdir()
         stage.mkdir()
@@ -150,18 +168,12 @@ async def prepare_site(
         directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             await _run(config, checkout, stage, reader.commit)
-            # Keep the stage and its descriptor alive until even a canceled read finishes.
-            work = asyncio.create_task(
-                asyncio.to_thread(
-                    _validate, directory, reader.commit, config.max_output_bytes, max_bytes
-                )
+            return await _offload(
+                partial(_validate, directory, reader.commit, config.max_output_bytes, max_bytes)
             )
-            try:
-                return await asyncio.shield(work)
-            except asyncio.CancelledError:
-                await asyncio.wait({work})
-                raise
         except OSError as exc:
             raise GitSourceError("cannot run site preparation or read a declared artifact") from exc
         finally:
             os.close(directory)
+    finally:
+        await _offload(temp.cleanup)

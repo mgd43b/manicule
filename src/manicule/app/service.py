@@ -138,7 +138,7 @@ from manicule.core.retrieval import (
     SupportsGeneration,
 )
 from manicule.core.source_lifecycle import LifecycleOutcome, LifecyclePlan
-from manicule.core.sources import sync_scope
+from manicule.core.sources import SyncScope, sync_scope
 from manicule.core.version import CORE_VERSION
 from manicule.core.write_timing import WriteTimings, timed_write_stage
 from manicule.ingest.knowledge import check as check_knowledge
@@ -2048,7 +2048,7 @@ class ApplicationService:
             retain_source_bytes = self.settings.storage.retain_source_bytes
         # Discovery runs in a child task. Give it and the following reconciliation
         # one identity so a pinned source can reuse exactly the inventory it published.
-        with sync_scope.set(object()):
+        with sync_scope.set(SyncScope()):
             report = await ingestion.sync(
                 name,
                 limit=limit,

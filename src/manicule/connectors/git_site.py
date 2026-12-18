@@ -104,6 +104,9 @@ class GitSiteConnector:
 
     full_inventory_authority = "direct_current_content"
 
+    restart_unpromoted_inventory = True
+    """Unpromoted refs depend on a process-local inventory. Rebuild before replay."""
+
     enumerates_full_inventory = True
     """Discovery walks the whole scope on every run, so every manifest is a full inventory.
 
@@ -411,6 +414,10 @@ class GitSiteConnector:
         """
         inventory = self._run_inventory.get()
         if (scope := sync_scope.get()) is not None:
+            if scope.recovered_ids is not None:
+                for identity in scope.recovered_ids:
+                    yield identity
+                return
             if scope is not self._completed_scope:
                 raise GitSourceError("the completed sync inventory is no longer current")
             inventory = self._current

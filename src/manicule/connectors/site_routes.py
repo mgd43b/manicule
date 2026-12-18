@@ -297,7 +297,9 @@ def decode_site_manifest(data: bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) ->
     if len(data) > max_bytes:
         raise SiteRouteError(f"site manifest exceeds the {max_bytes}-byte limit")
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=_object_without_duplicate_keys)
+        return json.loads(
+            data.decode("utf-8-sig"), object_pairs_hook=_object_without_duplicate_keys
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SiteRouteError("site manifest is not valid UTF-8 JSON") from exc
 

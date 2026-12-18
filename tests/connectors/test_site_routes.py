@@ -326,3 +326,7 @@ def test_exact_collision_checks_use_the_canonical_route_and_effective_identity()
         parse_site_manifest(_manifest(page, {"source": "b.md", "route": "/b", "id": "/topic.htm"}))
     parsed = parse_site_manifest(_manifest(page, {"source": "b.md", "route": "/topic.htm"}))
     assert [p.route for p in parsed.pages] == ["/topic.htm", "/topic.htm/"]
+
+
+def test_committed_utf8_manifest_can_start_with_a_byte_order_mark() -> None:
+    assert parse_site_manifest(b"\xef\xbb\xbf" + _manifest()).pages == ()

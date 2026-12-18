@@ -217,6 +217,11 @@ when `pages` is empty. The follow-up reconciliation uses that inventory and hono
 deletion ceiling. A standalone reconciliation fetches and builds afresh. Keep source-byte
 retention enabled for offline rebuilds of generated pages.
 
+If a retained sync stops before snapshot promotion, the next sync replaces its unfinished
+inventory and prepares the site afresh. This avoids combining a journaled prefix with a
+different build of the same commit. Once promoted, the verified snapshot supplies both
+content and membership for offline indexing and reconciliation, even after a restart.
+
 ### 1.3 Identity
 
 Identity priority is:

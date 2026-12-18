@@ -9,6 +9,7 @@ reconciliation pass can compare against.
 from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Self
 
@@ -20,7 +21,14 @@ type SourceId = str
 """A document's stable identifier within its source. Unique per connector, not globally."""
 
 
-sync_scope: ContextVar[object | None] = ContextVar("sync_scope", default=None)
+@dataclass(slots=True)
+class SyncScope:
+    """The membership of a verified publication being derived offline, if any."""
+
+    recovered_ids: tuple[SourceId, ...] | None = None
+
+
+sync_scope: ContextVar[SyncScope | None] = ContextVar("sync_scope", default=None)
 """One invocation including its follow-up reconciliation, shared with discovery workers."""
 
 

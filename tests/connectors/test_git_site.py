@@ -509,6 +509,9 @@ async def test_remote_publication_search_and_recovery(
             helper.write_text("#!/bin/sh\nexit 1\n")
             denied = await service.connector_sync("guide")
             assert denied.enumeration_failure_code == "needs_auth", denied
+            assert (
+                await service.snapshot_status("guide")
+            ).lifecycle.enumeration_failure_code == "needs_auth"
             assert not denied.watermark_advanced
             assert (
                 await store.get_acquisition_watermark("guide", connector.scope_fingerprint)
@@ -675,3 +678,64 @@ async def test_page_size_limit_does_not_cap_a_larger_route_manifest(repository: 
         assert (await connector.fetch(page.ref)).as_bytes() == b"<p>Hi</p>"
     finally:
         await connector.teardown()
+
+
+def _prepared_settings(repository: Path, tmp_path: Path) -> dict[str, ConnectorSettings]:
+    return {
+        "guide": ConnectorSettings(
+            type="git-site",
+            options={
+                "repository": str(repository),
+                "base_url": "https://docs.example.test/",
+                "prepare": _prepare_options(tmp_path),
+            },
+        )
+    }
+
+
+async def test_offline_derivation_reconciles_the_retained_publication(
+    repository: Path, tmp_path: Path
+) -> None:
+    settings = _prepared_settings(repository, tmp_path)
+    ingest = IngestSettings(reconcile_max_delete_fraction=0.5)
+    async with runtime_with_pipeline(tmp_path, connectors=settings, ingest=ingest) as runtime:
+        service = ApplicationService(runtime)
+        assert (await service.connector_sync("guide")).ingested == 2
+        (repository / "docs/guide.md").write_text("remove")
+        _commit(repository, "remove")
+        acquired = await service.connector_sync("guide", acquire_only=True)
+        assert acquired.watermark_advanced
+    (tmp_path / "approved.py").unlink()
+    async with runtime_with_pipeline(tmp_path, connectors=settings, ingest=ingest) as runtime:
+        report = await ApplicationService(runtime).connector_sync("guide")
+        assert report.reconciliation is not None
+        assert report.reconciliation.deleted == 1
+        assert len((tmp_path / "builds").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+async def test_interrupted_publication_restarts_with_a_fresh_inventory(
+    repository: Path, tmp_path: Path, bounded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _prepared_settings(repository, tmp_path)
+    async with runtime_with_pipeline(tmp_path, connectors=settings) as runtime:
+        service = ApplicationService(runtime)
+        if bounded:
+            first = await service.connector_sync("guide", limit=1)
+            assert not first.enumeration_completed
+        else:
+
+            async def interrupted(ref: DocRef) -> RawDocument:
+                raise GitSourceError("interrupted")
+
+            monkeypatch.setattr(await runtime.connector("guide"), "fetch", interrupted)
+            first = await service.connector_sync("guide")
+            assert first.enumeration_completed
+        assert not first.watermark_advanced
+    builder = tmp_path / "approved.py"
+    builder.write_text(builder.read_text().replace("Previously published", "redelivery"))
+    async with runtime_with_pipeline(tmp_path, connectors=settings) as runtime:
+        service = ApplicationService(runtime)
+        final = await service.connector_sync("guide")
+        assert final.watermark_advanced, final.error
+        assert any("redelivery" in h.text for h in (await service.search("redelivery")).hits)
