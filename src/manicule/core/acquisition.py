@@ -115,6 +115,7 @@ class AcquisitionFailureCode(StrEnum):
     """Bounded diagnostic vocabulary; arbitrary exception text is intentionally absent."""
 
     AUTHENTICATION = "authentication"
+    NEEDS_AUTH = "needs_auth"
     CAPACITY = "capacity"
     CURSOR_EXPIRED = "cursor_expired"
     SOURCE_TIMEOUT = "source_timeout"

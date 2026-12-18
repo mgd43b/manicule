@@ -63,6 +63,7 @@ from manicule.chunking import finalize_chunks
 from manicule.connectors.errors import (
     BodyUnavailableError,
     CursorExpiredError,
+    GitNeedsAuthError,
     NotFoundError,
     PinnedIdentityError,
     RemoteError,
@@ -296,7 +297,9 @@ def _enumeration_diagnostic(exc: Exception) -> AcquisitionDiagnostic | None:
     it, because an ``UNKNOWN`` stamped over every failure would tell an operator nothing the
     error type did not.
     """
-    if isinstance(exc, RequestTimeoutError):
+    if isinstance(exc, GitNeedsAuthError):
+        code = AcquisitionFailureCode.NEEDS_AUTH
+    elif isinstance(exc, RequestTimeoutError):
         code = AcquisitionFailureCode.SOURCE_TIMEOUT
     elif isinstance(exc, CursorExpiredError):
         code = AcquisitionFailureCode.CURSOR_EXPIRED

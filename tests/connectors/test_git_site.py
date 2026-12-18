@@ -6,12 +6,17 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
+from manicule.app.service import ApplicationService
+from manicule.config.settings import ConnectorSettings, IngestSettings
 from manicule.connectors.config import GitSiteConfig
+from manicule.connectors.git_mirror import GitMirror
 from manicule.connectors.git_reader import GitSourceError
 from manicule.connectors.git_site import GitSiteConnector
 from manicule.connectors.site_routes import SiteRouteError
@@ -19,7 +24,11 @@ from manicule.core.content import RawDocument
 from manicule.core.protocols import Connector
 from manicule.core.provenance import PROVENANCE_KEY, Provenance
 from manicule.core.sources import DiscoveredDoc, DocRef
+from manicule.ingest.ports import AcquisitionStore
 from manicule.testing import assert_connector_contract, assert_protocol_signatures
+from tests.app.runtime_fixture import runtime_with_pipeline
+from tests.connectors.git_site_fixture import FILE, HTML, published_site
+from tests.fakes import HashEmbedder
 
 _GIT = shutil.which("git") or "git"
 
@@ -298,5 +307,371 @@ async def test_a_standalone_pass_sees_a_page_the_revision_has_since_dropped(
         _commit(repository, "drop the guide")
 
         assert [identity async for identity in connector.reconcile()] == ["/"]
+    finally:
+        await connector.teardown()
+
+
+async def test_explicit_file_route_survives_validation_fetch_and_storage(repository: Path) -> None:
+    from tests.ingest.test_pipeline import build  # noqa: PLC0415
+
+    manifest = repository / "routes.json"
+    guide: dict[str, object] = {
+        "source": "docs/guide.md",
+        "route": "/guide/topic.htm",
+        "id": "stable",
+    }
+    pages = [guide, {"source": "docs/index.md", "route": "/home"}]
+    pipeline, store, _ = build()
+    for exact in (False, True):
+        if exact:
+            guide["exact"] = True
+        manifest.write_text(json.dumps({"version": 1, "pages": pages}))
+        _commit(repository, "opt into exact file route" if exact else "directory routes")
+        connector = GitSiteConnector(
+            _config(
+                repository,
+                route_manifest="routes.json",
+                base_url="https://docs.example.test/en-us/docs/",
+            )
+        )
+        try:
+            await connector.setup()
+            report = await pipeline.run(connector, retain_source_bytes=False)
+            assert not report.error
+            stored = await store.find_document("git-site", "stable")
+            assert stored
+            assert stored.provenance
+            assert stored.provenance.source
+            url = "https://docs.example.test/en-us/docs/guide/topic.htm" + ("" if exact else "/")
+            assert stored.uri == stored.provenance.source.canonical_uri == url
+            assert await store.find_document("git-site", "/home/")
+        finally:
+            await connector.teardown()
+
+
+_BUILD = """
+import json, os, sys, time
+from pathlib import Path
+out = Path(os.environ["MANICULE_SITE_OUTPUT"])
+commit = os.environ["MANICULE_SITE_COMMIT"]
+assert not any(out.iterdir())
+assert not Path(".git").exists() and not Path("untracked").exists()
+assert os.environ["TZ"] == "UTC"
+assert set(os.environ) <= {
+    "TZ", "HOME", "LC_CTYPE", "__CF_USER_TEXT_ENCODING", "MANICULE_SITE_COMMIT",
+    "MANICULE_SITE_OUTPUT",
+}
+assert not any(Path.home().iterdir())
+assert sys.argv[1] == "$UNEXPANDED"
+with Path(sys.argv[2]).open("a") as log:
+    log.write(commit + "\\n")
+mode = Path("docs/guide.md").read_text().strip()
+if mode == "fail":
+    sys.exit(1)
+if mode == "timeout":
+    time.sleep(30)
+pages = [{"id":"guide", "source":"page.html", "route":"/guide/install.htm"}]
+(out / "page.html").write_bytes(RENDERED)
+(out / "draft.html").write_text("Unpublished draft")
+if mode != "remove":
+    pages.append({"id":"other", "source":"other.htm", "route":"/other.html"})
+    (out / "other.htm").write_text("<p>Previously published</p>")
+if mode == "symlink":
+    (out / "other.htm").unlink()
+    (out / "other.htm").symlink_to(Path("docs/guide.md").resolve())
+if mode == "hardlink":
+    (out / "other.htm").unlink()
+    (out / "other.htm").hardlink_to(Path("docs/guide.md"))
+if mode == "parent-link":
+    (out / "link").symlink_to(Path("docs").resolve())
+    pages[-1]["source"] = "link/guide.md"
+if mode in {"missing", "../outside", "/absolute"}:
+    pages[-1]["source"] = mode
+if mode == "no-id":
+    del pages[-1]["id"]
+if mode == "duplicate":
+    pages[-1]["id"] = "guide"
+if mode == "collision":
+    pages[-1]["route"] = "/guide/%69nstall.htm"
+if mode == "escape":
+    pages[-1]["route"] = "/%2e%2e/escape"
+if mode == "wrong-commit":
+    commit = "0" * 40
+manifest = {"version": 1, "commit": commit, "pages": pages}
+if mode == "bad-version":
+    manifest["version"] = True
+if mode == "manifest-link":
+    Path("outside").write_text(json.dumps(manifest))
+    (out / "manifest.json").symlink_to(Path("outside").resolve())
+else:
+    (out / "manifest.json").write_text(json.dumps(manifest))
+"""
+
+
+def _prepare_options(tmp_path: Path) -> dict[str, JsonValue]:
+    builder = tmp_path / "approved.py"
+    builder.write_text(_BUILD.replace("RENDERED", repr(HTML)))
+    return {
+        "argv": [sys.executable, "-I", str(builder), "$UNEXPANDED", str(tmp_path / "builds")],
+        "env": {"TZ": "UTC"},
+        "timeout_s": 5,
+    }
+
+
+def _local_transport(monkeypatch: pytest.MonkeyPatch, origin: str) -> None:
+    # The production mirror still speaks only HTTPS. Redirect it to this test's loopback Git.
+    original = GitMirror.environment
+
+    def local(self: GitMirror) -> dict[str, str]:
+        env = original(self)
+        index = int(env["GIT_CONFIG_COUNT"])
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        env[f"GIT_CONFIG_KEY_{index}"] = f"url.{origin}/.insteadOf"
+        env[f"GIT_CONFIG_VALUE_{index}"] = "https://git.example.test/"
+        env["GIT_ALLOW_PROTOCOL"] = "http"
+        return env
+
+    monkeypatch.setattr(GitMirror, "environment", local)
+
+
+async def _assert_citation(service: ApplicationService, origin: str) -> str:
+    hits = (await service.search("xenolith")).hits
+    hit = next(hit for hit in hits if "xenolith" in hit.text)
+    assert hit.uri == origin + FILE
+    assert hit.anchor["fragment"] == "compiled-42"
+    async with httpx.AsyncClient(trust_env=False) as client:
+        assert (await client.get(hit.uri)).content == HTML
+        assert (await client.get(hit.uri + "/")).status_code == 404
+        assert (await client.get(hit.uri.removesuffix(".htm") + "/")).status_code == 404
+    return hit.uri
+
+
+_HELPER = (
+    '#!/bin/sh\nif [ "$1" = get ]; then printf "username=bot\\npassword=fixture-password\\n"; fi\n'
+)
+
+
+def _credential_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    helper = tmp_path / "helper"
+    helper.write_text(_HELPER)
+    helper.chmod(0o700)
+    monkeypatch.setenv("BROWSER_SESSION", "private")
+    monkeypatch.setenv("GIT_ASKPASS", str(helper))
+    monkeypatch.setenv("SSH_ASKPASS", str(helper))
+    monkeypatch.setenv("FETCH_TOKEN", "fixture-password")
+    return helper
+
+
+async def test_remote_publication_search_and_recovery(
+    repository: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = _credential_helper(tmp_path, monkeypatch)
+    (repository / "untracked").touch()
+    (repository / "docs/guide.md").write_text("fail")
+    embedder = HashEmbedder()
+    with published_site(repository) as origin:
+        _local_transport(monkeypatch, origin)
+        settings = ConnectorSettings(
+            type="git-site",
+            options={
+                "repository": "https://git.example.test/site",
+                "base_url": origin + "/en-us/docs/",
+                "credential_helper": str(helper),
+                "prepare": _prepare_options(tmp_path),
+            },
+        )
+        async with runtime_with_pipeline(
+            tmp_path,
+            embedder=embedder,
+            connectors={"guide": settings},
+            ingest=IngestSettings(reconcile_max_delete_fraction=0.5),
+        ) as runtime:
+            service = ApplicationService(runtime)
+            first = await service.connector_sync("guide")
+            assert first.ingested == 2, first.error
+            assert first.watermark_advanced
+            assert (tmp_path / "builds").read_text().splitlines() == [
+                _git(repository, "rev-parse", "HEAD")
+            ]
+            uri = await _assert_citation(service, origin)
+            embedder.seen.clear()
+            again = await service.connector_sync("guide")
+            assert again.skipped == 2, again
+            assert not embedder.seen
+
+            store = await runtime.documents()
+            assert isinstance(store, AcquisitionStore)
+            connector = await runtime.connector("guide")
+            assert isinstance(connector, GitSiteConnector)
+            checkpoint = await store.get_acquisition_watermark("guide", connector.scope_fingerprint)
+            assert checkpoint is not None
+            (repository / "untracked").unlink()
+            helper.write_text("#!/bin/sh\nexit 1\n")
+            denied = await service.connector_sync("guide")
+            assert denied.enumeration_failure_code == "needs_auth", denied
+            assert not denied.watermark_advanced
+            assert (
+                await store.get_acquisition_watermark("guide", connector.scope_fingerprint)
+                == checkpoint
+            )
+            assert len((tmp_path / "builds").read_text().splitlines()) == 2
+            helper.write_text(_HELPER)
+            for mode in ("fail", "missing"):
+                (repository / "docs/guide.md").write_text(mode)
+                _commit(repository, mode)
+                failed = await service.connector_sync("guide")
+                assert not failed.enumeration_completed
+                assert not failed.watermark_advanced
+                assert failed.reconciliation is None
+                assert (
+                    await store.get_acquisition_watermark("guide", connector.scope_fingerprint)
+                    == checkpoint
+                )
+                assert await store.count_documents(source="guide") == 2
+                assert any(h.uri == uri for h in (await service.search("xenolith")).hits)
+            (repository / "docs/guide.md").write_text("remove")
+            _commit(repository, "remove a page")
+            final = await service.connector_sync("guide")
+            assert final.reconciliation is not None, final
+            assert final.reconciliation.deleted == 1
+            assert await store.count_documents(source="guide") == 1
+
+
+async def test_preparation_rebuilds_the_same_commit_without_reusing_stale_bytes(
+    repository: Path, tmp_path: Path
+) -> None:
+    config = GitSiteConfig.model_validate(
+        {
+            "repository": str(repository),
+            "prepare": _prepare_options(tmp_path),
+            "base_url": "https://docs.example.test/",
+        }
+    )
+    connector = GitSiteConnector(config)
+    try:
+        first = await _discovered(connector)
+        page = next(item for item in first if item.source_id == "guide")
+        assert (await connector.fetch(page.ref)).content == HTML
+        builder = tmp_path / "approved.py"
+        builder.write_text(builder.read_text().replace("xenolith", "second"))
+        revised = next(item for item in await _discovered(connector) if item.source_id == "guide")
+        assert revised.version_token != page.version_token
+        assert b"second" in (await connector.fetch(revised.ref)).as_bytes()
+        with pytest.raises(GitSourceError):
+            await connector.fetch(page.ref)
+    finally:
+        await connector.teardown()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "symlink",
+        "parent-link",
+        "hardlink",
+        "manifest-link",
+        "bad-version",
+        "missing",
+        "../outside",
+        "/absolute",
+        "no-id",
+        "duplicate",
+        "collision",
+        "escape",
+        "wrong-commit",
+        "timeout",
+        "oversized",
+    ],
+)
+async def test_invalid_publications_never_yield_a_prefix(
+    repository: Path, tmp_path: Path, mode: str
+) -> None:
+    (repository / "docs/guide.md").write_text(mode)
+    _commit(repository, mode)
+    prepare = _prepare_options(tmp_path)
+    if mode == "timeout":
+        prepare["timeout_s"] = 0.2
+    if mode == "oversized":
+        prepare["max_output_bytes"] = len(HTML)
+    config = GitSiteConfig.model_validate(
+        {
+            "repository": str(repository),
+            "base_url": "https://docs.example.test/",
+            "prepare": prepare,
+        }
+    )
+    connector = GitSiteConnector(config)
+    try:
+        with pytest.raises((GitSourceError, ValidationError)):
+            await anext(connector.discover(None))
+        assert connector.watermark is None
+    finally:
+        await connector.teardown()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"prepare": {"argv": "/bin/echo text"}},
+        {"prepare": {"argv": []}},
+        {"prepare": {"argv": ["./build"]}},
+        {"prepare": {"argv": ["/bin/echo"], "env": {"GIT_ASKPASS": "secret"}}},
+        {"prepare": {"argv": ["/bin/echo"], "timeout_s": 0}},
+        {"prepare": {"argv": ["/bin/echo"]}, "route_manifest": "paths.json"},
+        {"credential_helper": "!untrusted command"},
+        {"credential_helper": "/bin/helper", "token_env": "FETCH_TOKEN"},
+    ],
+)
+def test_build_and_credentials_are_closed_operator_settings(options: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        GitSiteConfig.model_validate(
+            {
+                "repository": "https://git.example.test/site",
+                "base_url": "https://docs.example.test/",
+                **options,
+            }
+        )
+
+
+async def test_unset_fetch_token_stops_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.ingest.test_pipeline import build  # noqa: PLC0415
+
+    monkeypatch.delenv("FETCH_TOKEN", raising=False)
+    config = GitSiteConfig.model_validate(
+        {
+            "repository": "https://git.example.test/site",
+            "token_env": "FETCH_TOKEN",
+            "base_url": "https://docs.example.test/",
+            "prepare": _prepare_options(tmp_path),
+        }
+    )
+    connector = GitSiteConnector(config, mirror_root=tmp_path)
+    await connector.setup()
+    pipeline, _, _ = build()
+    report = await pipeline.run(connector, retain_source_bytes=False)
+    assert report.enumeration_failure_code == "needs_auth"
+    assert not (tmp_path / "builds").exists()
+
+
+async def test_page_size_limit_does_not_cap_a_larger_route_manifest(repository: Path) -> None:
+    (repository / "docs/topic.htm").write_text("<p>Hi</p>")
+    (repository / "routes.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "pages": [{"source": "docs/topic.htm", "route": "/topic.htm", "exact": True}],
+            }
+        )
+    )
+    _commit(repository, "publish a tiny HTML artifact")
+    connector = GitSiteConnector(
+        _config(repository, route_manifest="routes.json", include=["**/*.htm"], max_bytes=9)
+    )
+    try:
+        (page,) = await _discovered(connector)
+        assert page.media_type == "text/html"
+        assert (await connector.fetch(page.ref)).as_bytes() == b"<p>Hi</p>"
     finally:
         await connector.teardown()

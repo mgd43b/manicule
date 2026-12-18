@@ -83,7 +83,9 @@ type LifecycleOutcome = Literal[
 ]
 type InventoryRecovery = Literal["", "reenumeration_required", "reenumerating", "reconciled"]
 type FullInventoryAuthority = Literal["", "search", "direct_current_content"]
-type EnumerationFailureCode = Literal["", "source_timeout", "cursor_expired", "authentication"]
+type EnumerationFailureCode = Literal[
+    "", "source_timeout", "cursor_expired", "authentication", "needs_auth"
+]
 type LifecycleRefusalCode = Literal[
     "capacity",
     "snapshot_not_promoted",

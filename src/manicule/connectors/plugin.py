@@ -235,7 +235,7 @@ def build_confluence_snapshot(context: BuildContext) -> Connector:
 
 
 def build_git_site(context: BuildContext) -> Connector:
-    """Construct the local Git-backed website connector without importing it at discovery."""
+    """Construct the Git-backed website connector without importing it at discovery."""
     from manicule.connectors.git_site import GitSiteConnector  # noqa: PLC0415
 
     settings = context.config
@@ -245,7 +245,11 @@ def build_git_site(context: BuildContext) -> Connector:
             f"{type(settings).__name__} where it declares GitSiteConfig."
         )
         raise ConfigError(msg)
-    return GitSiteConnector(settings, name=_source_name(context, GIT_SITE_CONNECTOR_NAME))
+    return GitSiteConnector(
+        settings,
+        name=_source_name(context, GIT_SITE_CONNECTOR_NAME),
+        mirror_root=context.cache_dir / "git-mirrors",
+    )
 
 
 def build_git_docs(context: BuildContext) -> Connector:
@@ -471,7 +475,7 @@ class ConnectorsPlugin:
             keys.CONNECTOR.named(GIT_SITE_CONNECTOR_NAME),
             build_git_site,
             config_model=GitSiteConfig,
-            summary="Pages from one pinned local Git commit, cited by their public site routes.",
+            summary="Pages from one pinned Git commit, cited by their public site routes.",
         )
         registry.add(
             keys.CONNECTOR.named(GIT_DOCS_CONNECTOR_NAME),

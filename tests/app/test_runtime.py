@@ -43,6 +43,7 @@ from manicule.plugins import ENTRY_POINT_GROUP, installed_entry_points
 from manicule.plugins.manifest import ComponentKind
 from manicule.plugins.registry import discover
 from manicule.storage.config import DOC_STORE_NAME, VECTOR_STORE_NAME
+from tests.app.runtime_fixture import runtime_with_pipeline as _runtime_with_a_buildable_pipeline
 from tests.ingest import fakes
 
 if TYPE_CHECKING:
@@ -2156,45 +2157,6 @@ async def test_reset_physical_failure_is_retryable_and_never_reports_success(
         assert again.documents == 0
         assert again.chunks == 0
         assert again.vector_rows_removed == 0
-
-
-def _runtime_with_a_buildable_pipeline(
-    environment: Path,
-    *,
-    detect_on_ingest: bool = True,
-    retain_source_bytes: bool = True,
-    workspace: str = "default",
-    embedder: Any | None = None,
-) -> Runtime:
-    """A runtime whose ``pipeline()`` can actually be resolved.
-
-    Both components are bound rather than stubbed past. The chunker is the reason: a real one
-    counts tokens with a stand-in vocabulary until an embedder is bound, and ingest refuses a
-    provisional fingerprint outright — correctly, and unhelpfully for a test about a different
-    fingerprint entirely. Binding a chunker whose boundaries are already measured lets the
-    pipeline build so that what it stamps can be read off it.
-    """
-    from tests.fakes import HashEmbedder  # noqa: PLC0415
-    from tests.ingest.fakes import BlockChunker  # noqa: PLC0415 - fakes, local to this harness
-
-    found = discover()
-    bound = found.registry.bind("test")
-    # Named ``local`` rather than something invented: provider names are what the credential
-    # policy reads, and anything outside the keyless set is required to carry an API key.
-    selected_embedder = HashEmbedder() if embedder is None else embedder
-    bound.add(keys.EMBEDDER.named("local"), lambda _: selected_embedder)
-    bound.add(keys.CHUNKER.named("block"), lambda _: BlockChunker())
-    settings = Settings(
-        data_dir=environment / "data",
-        workspace=workspace,
-        embedding={"provider": "local"},  # pyright: ignore[reportArgumentType]
-        storage={"retain_source_bytes": retain_source_bytes},  # pyright: ignore[reportArgumentType]
-        rag={  # pyright: ignore[reportArgumentType]
-            "chunker": "block",
-            "glossary": {"detect_on_ingest": detect_on_ingest},
-        },
-    )
-    return Runtime(settings, discovery=found)
 
 
 async def test_a_forced_run_that_stops_at_the_limit_says_so() -> None:
