@@ -1714,6 +1714,19 @@ class AcquisitionJournalMixin(WorkspaceScoped):
             ).scalar_one_or_none()
             return None if row is None else await _run_with_current_omissions(session, row)
 
+    @staticmethod
+    async def _retire_unpromoted_inventory(
+        session: AsyncSession, row: models.AcquisitionRun
+    ) -> None:
+        """Release journal and blob reservations in the same transaction that fences the run."""
+        references = await _blob_backlog_references(
+            session,
+            models.AcquisitionRecord.run_id == row.id,
+            models.AcquisitionRecord.state.in_(_BLOB_BACKLOG_STATES),
+        )
+        await _release_blob_backlog_pins(session, references)
+        row.state = AcquisitionRunState.SETTLED
+
     def _has_live_owner(self, row: models.AcquisitionRun, now: datetime) -> bool:
         if row.lease_owner is None or (
             row.lease_expires_at is not None and row.lease_expires_at <= now
@@ -1835,6 +1848,7 @@ class AcquisitionJournalMixin(WorkspaceScoped):
                 and row.promoted_at is None
                 and not leased
             ):
+                await self._retire_unpromoted_inventory(session, row)
                 row = None
             superseded = [candidate for candidate in candidates if candidate is not row]
             predecessor = next(

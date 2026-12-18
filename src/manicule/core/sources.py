@@ -26,6 +26,7 @@ class SyncScope:
     """The membership of a verified publication being derived offline, if any."""
 
     recovered_ids: tuple[SourceId, ...] | None = None
+    recovered_snapshot_id: str | None = None
 
 
 sync_scope: ContextVar[SyncScope | None] = ContextVar("sync_scope", default=None)

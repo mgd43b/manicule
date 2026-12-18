@@ -23,7 +23,7 @@ from manicule.connectors.site_routes import SiteRouteError
 from manicule.core.content import RawDocument
 from manicule.core.protocols import Connector
 from manicule.core.provenance import PROVENANCE_KEY, Provenance
-from manicule.core.sources import DiscoveredDoc, DocRef
+from manicule.core.sources import DiscoveredDoc, DocRef, SyncScope, sync_scope
 from manicule.ingest.ports import AcquisitionStore
 from manicule.testing import assert_connector_contract, assert_protocol_signatures
 from tests.app.runtime_fixture import runtime_with_pipeline
@@ -718,7 +718,9 @@ async def test_interrupted_publication_restarts_with_a_fresh_inventory(
     repository: Path, tmp_path: Path, bounded: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = _prepared_settings(repository, tmp_path)
-    async with runtime_with_pipeline(tmp_path, connectors=settings) as runtime:
+    async with runtime_with_pipeline(
+        tmp_path, connectors=settings, ingest=IngestSettings(max_journal_records=2)
+    ) as runtime:
         service = ApplicationService(runtime)
         if bounded:
             first = await service.connector_sync("guide", limit=1)
@@ -734,8 +736,64 @@ async def test_interrupted_publication_restarts_with_a_fresh_inventory(
         assert not first.watermark_advanced
     builder = tmp_path / "approved.py"
     builder.write_text(builder.read_text().replace("Previously published", "redelivery"))
-    async with runtime_with_pipeline(tmp_path, connectors=settings) as runtime:
+    async with runtime_with_pipeline(
+        tmp_path, connectors=settings, ingest=IngestSettings(max_journal_records=2)
+    ) as runtime:
         service = ApplicationService(runtime)
         final = await service.connector_sync("guide")
         assert final.watermark_advanced, final.error
         assert any("redelivery" in h.text for h in (await service.search("redelivery")).hits)
+
+
+async def test_late_offline_reconciliation_cannot_delete_a_newer_publication(
+    repository: Path, tmp_path: Path
+) -> None:
+    settings = _prepared_settings(repository, tmp_path)
+    (repository / "docs/guide.md").write_text("remove")
+    _commit(repository, "one page")
+    async with runtime_with_pipeline(tmp_path, connectors=settings) as runtime:
+        service = ApplicationService(runtime)
+        await service.connector_sync("guide", acquire_only=True)
+        ingestion = await runtime.ingestion()
+        with sync_scope.set(SyncScope()):
+            resumed = await ingestion.sync("guide")
+            assert resumed.complete
+            (repository / "docs/guide.md").write_text("restore")
+            _commit(repository, "two pages")
+            newer = await service.connector_sync("guide")
+            assert newer.watermark_advanced
+            late = await ingestion.reconcile("guide", dry_run=False, max_delete_fraction=0.5)
+            assert late.skipped
+            assert await (await runtime.documents()).count_documents(source="guide") == 2
+
+
+async def test_repeated_cancellation_waits_for_staging_io() -> None:
+    import threading  # noqa: PLC0415
+
+    from manicule.connectors.git_site_prepare import (  # noqa: PLC0415
+        _offload,  # pyright: ignore[reportPrivateUsage] - exercise the cancellation boundary
+    )
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def pending_write() -> None:
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=10)
+        finished.set()
+
+    task = asyncio.create_task(_offload(pending_write))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for _ in range(3):
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()

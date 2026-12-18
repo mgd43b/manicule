@@ -1908,7 +1908,6 @@ class IngestPipeline:
         acquisitions = run.acquisitions
         if acquisitions is None:  # pragma: no cover - selected structurally
             return
-        await self._verify_resumed_snapshot(run, acquisitions)
 
         async def owned(work: Coroutine[object, object, None], name: str) -> None:
             async with asyncio.TaskGroup() as ownership:
@@ -1917,6 +1916,8 @@ class IngestPipeline:
                     self._heartbeat_acquisition_until_done(run, task), name="lease-heartbeat"
                 )
 
+        if run.snapshot_completeness is not None:
+            await owned(self._verify_resumed_snapshot(run, acquisitions), "snapshot-verification")
         if run.acquisition_state is AcquisitionRunState.ENUMERATING:
             if run.resume_completed:
                 run.report.enumeration_completed = True
@@ -2105,6 +2106,7 @@ class IngestPipeline:
         if len(ids) != run.accepted:
             raise RuntimeError("verified inventory changed during recovery")
         scope.recovered_ids = tuple(ids)
+        scope.recovered_snapshot_id = run.acquisition_run_id
 
     async def _owned_acquisition(self, run: _Sync, work: Awaitable[bool]) -> bool:
         """Run a bool-returning acquisition phase with the same independent lease heartbeat."""

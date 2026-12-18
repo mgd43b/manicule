@@ -54,7 +54,11 @@ async def _offload[Result](operation: Callable[[], Result]) -> Result:
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
-        await asyncio.gather(work, return_exceptions=True)
+        # Another cancellation cannot be allowed to cancel the join itself.
+        joined = asyncio.gather(work, return_exceptions=True)
+        while not joined.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(joined)
         raise
 
 
