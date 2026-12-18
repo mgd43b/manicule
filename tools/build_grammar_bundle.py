@@ -95,12 +95,12 @@ requires-python = ">=3.14"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/{module}"]
-# The load-bearing line. Every byte of the payload is a compiled shared library, hatchling
+# The load-bearing line. Include shared libraries and their verification files. Hatchling
 # honors a `.gitignore` beside this file, and `*.so` is one of the most commonly ignored
 # patterns in existence. Without this the build still succeeds and still installs — and the
 # wheel carries a manifest describing libraries that are not in it, which surfaces on the
 # air-gapped host as a bundle that is present and empty.
-artifacts = ["*.so", "*.dylib", "*.dll"]
+artifacts = ["*.so", "*.dylib", "*.dll", "*.sha256"]
 '''
 """The packaging metadata that makes ``--package`` output an installable distribution.
 
@@ -150,7 +150,7 @@ def package_metadata(bundle: grammar_bundle.GrammarBundle) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     """Build the bundle. Returns a process exit status."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0] if __doc__ else None)
     parser.add_argument(
         "--output",
         type=Path,

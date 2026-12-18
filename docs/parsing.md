@@ -1800,12 +1800,8 @@ pre-seeded at install time and a declared language set.**
 It is the maintained successor to the older bundled-grammar package, requires
 `tree-sitter >= 0.23`, and its manifest lists 371 languages.
 
-**The size objection is not the problem; the delivery mechanism is.** The wheel is about
-2.1 MB and installs to roughly 4.7 MB — negligible next to a dependency set that already
-pulls PyTorch for the reranker. It is that small for a reason that matters far more than
-the number: **the grammars are not in the wheel.** They are downloaded on first use, per
-language, from GitHub releases into a per-user cache. A fresh install has zero grammars and
-needs network egress to GitHub the first time it parses a `.py` file.
+**The grammars are distributed separately from the wheel.** The pack can download them
+from a GitHub release into a per-user cache on first use. A fresh install has zero grammars.
 
 That is a corpus-consistency hazard wearing a different hat. Left alone it means code
 chunks one way on a machine that reached GitHub and another way on a machine that did not —
@@ -1816,8 +1812,7 @@ guardrail. So it is closed in three moves:
 1. **A declared language set**, pinned in configuration rather than discovered from whatever
    happens to be cached. manicule supports the languages it declares and no others.
 2. **Pre-seed, never lazy-load.** `manicule init` and `manicule doctor --fix` prefetch the
-   declared set (`download_all()` / `prefetch()`, with the cache directory and language set
-   fixed via `configure(PackConfig(...))`). Container images prefetch at build time, or build
+   declared set through `Pack.prefetch()`. Container images prefetch at build time, or build
    from a pack staged into the build context by whoever already has one — §8.1.2. The manifest
    URL is overridable, so an air-gapped deployment can point at an internal mirror.
 
@@ -1836,20 +1831,15 @@ guardrail. So it is closed in three moves:
    every command this subsystem names and fails if it is absent, if its flag is absent, or if
    running it does not reach `prefetch`.
 
-   **Two things about the pack's own API make this less obvious than it reads**, and both
-   were found by observation rather than from its documentation:
+   Each worker creates its own `Pack` from the configured cache root and language set.
+   The Python binding requires the handle to stay on the thread that created it. Changing
+   the configuration invalidates each worker's handle, parsers and compiled queries on
+   next use. A separate handle probes the cache layout without disturbing a running parser.
 
-   - `configure(PackConfig(cache_dir=None))` does **not** restore the default cache. An
-     absent `cache_dir` means "keep whatever is in force", so a call meaning "go back to the
-     default" silently keeps the previous override. `manicule` captures the pack's default on
-     first use and passes it back explicitly.
-   - `prefetch()` returns **successfully** for a language already in the pack's
-     process-global registry, whatever the configured cache actually holds. A container build
-     that parses one Python file and then pre-seeds into the image directory is told it
-     succeeded and ships an image with no grammars in it — which surfaces on an air-gapped
-     host as a refusal to parse code that worked on the machine that built the image. So the
-     cache is asked afterwards, and a pre-seed that wrote nothing is a `GrammarFetchError`
-     naming what is still absent.
+   After prefetch, manicule checks the directory for every requested language. If the
+   download reported success but left a grammar missing, `GrammarFetchError` names it.
+   During ingest, parsers and tags queries use `Pack.language_cache_only()`, so a missing
+   or damaged library cannot trigger a network request.
 
    CI pre-seeds too, and asserts the cache is populated afterwards. The code parser's suite
    skips precisely when a grammar is absent — right for a developer's machine, and green for
@@ -1878,7 +1868,7 @@ Pre-seeding closes the ordinary case and not the air-gapped one. `prefetch` stil
 and a host with no route to the grammar release has nothing to fetch from; pointing the
 manifest URL at an internal mirror works and assumes somebody has a mirror, which is exactly
 the assumption an air-gapped site cannot make. So grammars can arrive with the install
-instead: **a bundle is a directory of grammar libraries plus a manifest**, built by
+instead. A bundle contains **libraries, their SHA-256 files and a manifest**. It is built by
 `tools/build_grammar_bundle.py` on a machine that does have network access, and carried to the
 target by whatever moves the install itself.
 
@@ -1917,12 +1907,11 @@ so a builder constructing the name from the language key writes a bundle silentl
 Each candidate is offered to the pack alone in an empty directory and the pack says which
 language it answers for; the answer goes in the manifest, so nothing downstream needs a rule.
 
-**A grammar that is present and will not load now refuses through the same door as a missing
-one.** `downloaded_languages()` answers from file names, so a wrong-platform library is
-reported as present and then fails at `get_parser` with `Language 'python' not found` — which
-reaches the parser chain as an ordinary exception and *advances* it, handing the document to
-the next parser. `GrammarUnusableError` is a subclass of `GrammarUnavailableError`, so
-everything already written to stop on a missing grammar stops on a broken one unchanged.
+**Keep the `.sha256` file beside each library.** The builder checks the original download
+against this file before including both in a bundle. Seeding checks the bytes against the
+manifest and installs the digest alongside the library. The pack verifies it again on load.
+A file name alone can appear in `downloaded_languages()` even when the library fails that
+check. Manicule raises `GrammarUnusableError` and stops the parser chain in that case.
 
 **`--package` output is a distribution, and the test proves it by installing it.** The metadata
 is written by the builder rather than by whoever consumes its output — it was not, once, and the
@@ -1931,8 +1920,8 @@ naming the pack release and the platform somewhere that could see neither. The v
 both (`1.14.3+macos.arm64`, a PEP 440 local segment, so it describes what the thing is good for
 in `pip list`). Two lines in it are load-bearing rather than boilerplate:
 
-- `artifacts = ["*.so", "*.dylib", "*.dll"]`. The payload is entirely compiled shared libraries,
-  hatchling honors a `.gitignore` beside the project it builds, and `*.so` is one of the most
+- `artifacts = ["*.so", "*.dylib", "*.dll", "*.sha256"]`. The wheel needs the libraries and
+  their digests. Hatchling honors a `.gitignore` beside the project it builds, and `*.so` is one of the most
   commonly ignored patterns in existence. Without it the wheel builds, installs, and carries a
   manifest describing libraries that are not in it — demonstrated, not theorized.
 - No dependency on `manicule`. A bundle is valid for a `tree-sitter-language-pack` release and a
@@ -1999,7 +1988,7 @@ is what makes them usable here at all, since a query set that varied by machine 
 
 The mechanism is worth stating exactly, because the obvious check misleads. There are **no
 `.scm` files in the wheel** — someone looking for them will find none and conclude this is
-wrong. The query patterns are **compiled into the native library** (the same ~4.6 MB
+wrong. The query patterns are **compiled into the native library** (the same
 `_native.abi3.so` that contains no grammars), as query-pattern strings baked into the binary,
 and are reached through `get_tags_query()`. That is precisely *why* they survive an offline
 install when the grammars do not: they were never separate files to fetch.
@@ -2057,9 +2046,9 @@ So the pack release is one of the code parser's `libraries` in its `ParseFingerp
 beside the tree-sitter runtime, and it is compared **per document** in `documents.parse_fp`. A
 pack release makes every code document's lineage differ from the installed parser's; the next
 sync re-parses them as a `LINEAGE` change, `manicule document reindex --stale` selects exactly that
-set without waiting for one, and every other document is untouched. The pack is recorded as one
-release rather than per language because it ships as one bundle: every grammar moves together,
-and the release describes them exactly.
+set without waiting for one, and every other document is untouched. Re-parsing reuses stored
+vectors for unchanged embedding inputs. The code parser alone requires no full re-embed.
+The pack ships every grammar together, so the parser records one release for all languages.
 
 **It used to be corpus-wide, and that was the mistake this section once described as a
 feature.** The first design put a `grammars: {language: version}` map in `ChunkFingerprint` and

@@ -46,7 +46,6 @@ writes the answer into the manifest. The seeding path then needs no rule at all.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -55,7 +54,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
@@ -338,8 +337,13 @@ class GrammarBundle:
             try:
                 partial.write_bytes(self._verified_bytes(language))
                 shutil.copymode(self.path_for(language), partial)
+                # Publish the digest first so the pack never sees a new library without it.
+                _sidecar(partial).write_text(entry.sha256 + "\n", encoding="ascii")
+                shutil.copymode(partial, _sidecar(partial))
+                _sidecar(partial).replace(_sidecar(destination))
                 partial.replace(destination)
             finally:
+                _sidecar(partial).unlink(missing_ok=True)
                 partial.unlink(missing_ok=True)
         return tuple(wanted)
 
@@ -434,9 +438,9 @@ def read(root: Path) -> GrammarBundle:
     describes grammars whose parse trees are not the ones this install's fingerprint claims. A
     bundle built on another platform contains libraries that either fail to load or, worse,
     load and are refused later by something less specific. A truncated library is reported by
-    the pack as a language it has, and then fails at ``get_parser`` with "not found".
+    the pack as present and then fails at cache-only load time.
 
-    Sizes are checked here and hashes are not: a size check is a ``stat`` and catches the
+    Check sizes and digest files here. A size check is a ``stat`` and catches the
     truncation case, while hashing is deferred to the copy in :meth:`GrammarBundle.seed`, which
     reads every byte regardless.
 
@@ -500,7 +504,7 @@ def read(root: Path) -> GrammarBundle:
         license=check_license(str(manifest.get("license", ""))),
         grammars=_entries(manifest, manifest_path),
     )
-    _check_sizes(bundle)
+    _check_files(bundle)
     return bundle
 
 
@@ -531,8 +535,26 @@ def _entries(manifest: Mapping[str, Any], path: Path) -> Mapping[str, BundledGra
         raise GrammarBundleError(msg) from exc
 
 
-def _check_sizes(bundle: GrammarBundle) -> None:
-    """Every library present, and every one the length the manifest recorded."""
+def _sidecar(library: Path) -> Path:
+    """The digest the v2 pack verifies before loading a native library."""
+    return library.with_name(library.name + ".sha256")
+
+
+def _check_sidecar(library: Path, digest: str) -> None:
+    """Check the existing digest before accepting a library into the bundle."""
+    path = _sidecar(library)
+    try:
+        recorded = path.read_bytes().strip()
+    except OSError as exc:
+        msg = f"cannot read grammar checksum {path}: {exc}"
+        raise GrammarBundleError(msg) from exc
+    if recorded != digest.encode("utf-8"):
+        msg = f"grammar checksum {path} does not match the expected sha256 for {library}"
+        raise GrammarBundleError(msg)
+
+
+def _check_files(bundle: GrammarBundle) -> None:
+    """Check library sizes and sidecar values against the manifest."""
     wrong: list[str] = []
     for language in bundle.languages:
         entry = bundle.grammars[language]
@@ -542,6 +564,7 @@ def _check_sizes(bundle: GrammarBundle) -> None:
         except OSError:
             wrong.append(f"{language} ({entry.filename}: missing)")
             continue
+        _check_sidecar(path, entry.sha256)
         if size != entry.size:
             wrong.append(f"{language} ({entry.filename}: {size} bytes, expected {entry.size})")
     if wrong:
@@ -697,11 +720,15 @@ def build(
     for language in wanted:
         origin = found[language]
         content = origin.read_bytes()
-        shutil.copy2(origin, library_dir / origin.name)
+        digest = hashlib.sha256(content).hexdigest()
+        _check_sidecar(origin, digest)
+        target = library_dir / origin.name
+        shutil.copy2(origin, target)
+        shutil.copy2(_sidecar(origin), _sidecar(target))
         entries[language] = BundledGrammar(
             language=language,
             filename=origin.name,
-            sha256=hashlib.sha256(content).hexdigest(),
+            sha256=digest,
             size=len(content),
         )
 
@@ -723,7 +750,7 @@ def build(
 def _discover_libraries(languages: Sequence[str], source: Path) -> dict[str, Path]:
     """Ask the pack which file in ``source`` is which language's grammar.
 
-    Two passes, because a probe is a directory of symlinks and a pack reconfiguration, and
+    Two passes, because a probe is a scratch directory and a fresh pack, and
     doing 24 of them when 23 are answerable by name is waste rather than rigor. The name is
     still *confirmed* by a probe — an unconfirmed name match is the guess this function exists
     to avoid.
@@ -744,20 +771,19 @@ def _discover_libraries(languages: Sequence[str], source: Path) -> dict[str, Pat
 
     found: dict[str, Path] = {}
     unclaimed = set(candidates)
-    with _pack_configuration_restored():
-        for language in languages:
-            expected = source / f"libtree_sitter_{language}{library_suffix()}"
-            if expected in unclaimed and _answers_for(expected, language):
-                found[language] = expected
-                unclaimed.discard(expected)
-        for language in languages:
-            if language in found:
-                continue
-            for candidate in sorted(unclaimed):
-                if _answers_for(candidate, language):
-                    found[language] = candidate
-                    unclaimed.discard(candidate)
-                    break
+    for language in languages:
+        expected = source / f"libtree_sitter_{language}{library_suffix()}"
+        if expected in unclaimed and _answers_for(expected, language):
+            found[language] = expected
+            unclaimed.discard(expected)
+    for language in languages:
+        if language in found:
+            continue
+        for candidate in sorted(unclaimed):
+            if _answers_for(candidate, language):
+                found[language] = candidate
+                unclaimed.discard(candidate)
+                break
 
     missing = [language for language in languages if language not in found]
     if missing:
@@ -794,40 +820,5 @@ def _answers_for(candidate: Path, language: str) -> bool:
             probe.symlink_to(candidate)
         except OSError:  # pragma: no cover - filesystems without symlinks
             shutil.copy2(candidate, probe)
-        pack.configure(pack.PackConfig(cache_dir=directory, languages=[language]))
-        return language in set(pack.downloaded_languages())
-
-
-@contextlib.contextmanager
-def _pack_configuration_restored() -> Generator[None]:
-    """Put the pack back on the configuration it had, afterwards.
-
-    The pack keeps one registry per process and probing repoints it two dozen times. Without
-    this, building a bundle inside a running process would leave the pack looking at a
-    temporary directory that no longer exists — and every later ``is_available`` call would
-    answer ``False`` for grammars sitting right there.
-
-    What is restored is **what was in force**, read back from the pack and the environment,
-    rather than manicule's defaults. Restoring the default would be the same class of bug as
-    the one being guarded against: a container that configured an image-local cache and then
-    built a bundle would silently be moved back to the per-user cache, and would look for its
-    grammars somewhere they have never been.
-    """
-
-    from manicule.parsers import grammars  # noqa: PLC0415 - avoids an import cycle
-
-    # Read back from the pack, which is what this restores and what the docstring promises.
-    # It broke on 1.15 because `configure` no longer accepted what `cache_dir()` reports, so
-    # every restore appended the layout again; it is safe once more because `configure_pack`
-    # normalizes a library directory back to the root the pack wants. Reading a remembered
-    # value here instead would restore what *manicule* last configured, and `_answers_for`
-    # reconfigures the pack directly two dozen times per build — so what is in force and what
-    # manicule remembers are not the same thing, and only the first one is the truth.
-    cache = grammars.cache_directory()
-    manifest_url = os.environ.get(grammars.MANIFEST_URL_ENV)
-    try:
-        yield
-    finally:
-        grammars.configure_pack(
-            grammars.DECLARED_LANGUAGES, cache_dir=cache, manifest_url=manifest_url
-        )
+        handle = pack.pack_with_config(pack.PackConfig(cache_dir=directory, languages=[language]))
+        return language in handle.downloaded_languages()

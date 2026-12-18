@@ -79,8 +79,7 @@ resolves it by its own rules rather than by ones copied in here.
 def restore_pack_configuration() -> Iterator[None]:
     """Put the pack back on its default cache and manifest after every test.
 
-    The pack keeps one registry per process, so a test that points it at a temporary directory
-    would otherwise decide what every later test can see.
+    Workers share the configuration, so a temporary cache could affect later tests.
     """
     yield
     grammars.configure_pack(grammars.DECLARED_LANGUAGES)
@@ -269,7 +268,7 @@ def test_a_bundle_installed_as_a_distribution_needs_no_configuration(
     package = tmp_path / "dist"
     exit_code = main(["--output", str(package), "--package", "--languages", *BUNDLE_LANGUAGES])
     assert exit_code == 0
-    (package / ".gitignore").write_text("*.so\n*.dylib\n*.dll\n", encoding="utf-8")
+    (package / ".gitignore").write_text("*.so\n*.dylib\n*.dll\n*.sha256\n", encoding="utf-8")
 
     installed = _install(package, tmp_path / "installed")
     result = _air_gapped_child(
@@ -660,6 +659,18 @@ def test_a_truncated_library_is_refused_when_the_bundle_is_read(
     assert "1024" in str(raised.value)
 
 
+def test_a_bundle_missing_a_digest_is_refused_before_seeding(
+    bundle: grammar_bundle.GrammarBundle, tmp_path: Path
+) -> None:
+    """A bundle must also be usable directly as a read-only v2 cache."""
+    damaged = _copied_bundle(bundle, tmp_path)
+    library = grammar_bundle.read(damaged).path_for("python")
+    library.with_name(library.name + ".sha256").unlink()
+
+    with pytest.raises(grammar_bundle.GrammarBundleError, match="checksum"):
+        grammar_bundle.read(damaged)
+
+
 def test_a_library_missing_from_the_bundle_is_refused_when_it_is_read(
     bundle: grammar_bundle.GrammarBundle, tmp_path: Path
 ) -> None:
@@ -830,21 +841,9 @@ def test_a_manifest_with_no_license_at_all_is_refused(
 def test_a_grammar_that_cannot_be_loaded_refuses_instead_of_declining(tmp_path: Path) -> None:
     """The gap a bundle opens, closed: present, reported as downloaded, and unloadable.
 
-    ``downloaded_languages()`` answers from file names, so anything with the right name is a
-    language this machine has. Left unwrapped, the pack then raises ``Language 'python' not
-    found`` — which reaches the parser chain as an ordinary exception and **advances it**, so
-    the document is handed to whatever comes next. For source code that is the plain-text
-    parser, and a line-split file is exactly the outcome the declared language set exists to
-    prevent.
-
-    Asserted as *not* a ``ParseError`` and *is* a ``GrammarUnavailableError``, so a caller
-    already written to stop on a missing grammar stops on a broken one without being changed.
-
-    **In a subprocess, and the reason is itself the bug being guarded against.** The grammar
-    pack keeps one registry per process and ``get_parser`` answers from it, so a process that
-    has already loaded Python hands back the working grammar however broken the file on disk
-    is. In-process this test passes while checking nothing — the same shape as the pre-seed
-    that reports success against an empty cache.
+    The pack can list a library by file name even when it cannot verify the contents.
+    Use a fresh process so that an already loaded parser cannot mask the failure.
+    The refusal must stop the parser chain before it can fall back to plain text.
     """
     # The file name is asked of this machine's real cache and handed to the child, which has
     # nothing to ask: it is air-gapped and its cache is empty. Spelled out in the script it
@@ -1010,6 +1009,23 @@ def test_a_bundle_cannot_be_built_for_a_language_the_source_lacks(tmp_path: Path
     assert not (tmp_path / "bundle" / grammar_bundle.MANIFEST_NAME).exists()
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_build_refuses_a_missing_or_mismatched_source_checksum(
+    tmp_path: Path, *, missing: bool
+) -> None:
+    """Do not create a new trusted digest for a damaged download."""
+    require_source_grammars(("python",))
+    library = cached_library("python")
+    source = tmp_path / "source"
+    source.mkdir()
+    shutil.copy2(library, source)
+    if not missing:
+        (source / f"{library.name}.sha256").write_text("0" * 64, encoding="ascii")
+
+    with pytest.raises(grammar_bundle.GrammarBundleError, match="checksum"):
+        grammar_bundle.build(["python"], tmp_path / "bundle", source=source)
+
+
 def test_a_bundle_cannot_be_built_from_an_empty_source(tmp_path: Path) -> None:
     """The cache nobody pre-seeded. Named as such, rather than as a missing language."""
     source = tmp_path / "source"
@@ -1032,7 +1048,7 @@ def test_a_bundle_cannot_be_built_for_a_language_manicule_does_not_declare(
 def test_building_a_bundle_leaves_the_pack_where_it_found_it(
     tmp_path: Path, empty_cache: Path
 ) -> None:
-    """Discovery repoints the pack two dozen times, and the pack has one registry per process.
+    """Each probe must leave the active pack untouched.
 
     Restoring *what was in force* rather than the default matters here: a container that
     configured an image-local cache and then built a bundle would otherwise be moved back to
@@ -1041,6 +1057,7 @@ def test_building_a_bundle_leaves_the_pack_where_it_found_it(
     """
     real_library = cached_library("python")  # named first: it puts the pack back on its default
     shutil.copy2(real_library, empty_cache / real_library.name)
+    shutil.copy2(f"{real_library}.sha256", empty_cache)
     grammars.configure_pack(
         grammars.DECLARED_LANGUAGES, cache_dir=empty_cache, manifest_url=UNREACHABLE_MANIFEST
     )

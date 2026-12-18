@@ -34,42 +34,11 @@ different embeddings, one corpus. Platform may change *throughput*; it must neve
    (:class:`GrammarUnusableError`), because the pack reports it as downloaded and then fails
    with "language not found", which reads as a routing mistake rather than a broken file.
 
-**The pack API this module is built on, and why each call was chosen.** Established by
-reading the installed package rather than from documentation, because the obvious call is
-the wrong one twice over:
-
-``SupportedLanguage``
-    The 371 names, as a ``Literal`` in the wheel. This is what a declared key is validated
-    against, and the choice is not the obvious one. ``manifest_languages()`` reads like the
-    right call and **is not offline**: it reads a manifest file from the cache and fetches
-    that file when the cache lacks it, so on a fresh install it raises a download error
-    instead of answering — which would make validating the declared set require the network
-    that the declared set exists to stop depending on. ``has_language()`` does answer
-    offline, but it accepts *aliases*, which would let through a name that
-    ``downloaded_languages()`` never reports. The ``Literal`` is plain data in the wheel and
-    answers with no I/O at all.
-
-``downloaded_languages()``
-    The languages whose shared library is already in the cache. **This is the absence check,
-    and it is the only one that does not touch the network.** ``available_languages()``
-    reports the same set under a name that reads like the manifest; using it would work but
-    invites the reader to think it means "supported".
-
-``get_parser(name)``
-    Loads a grammar — **and downloads it if the cache lacks it.** So it is never called
-    without :func:`is_available` having answered first; that ordering is what makes the
-    refusal a refusal instead of an implicit fetch.
-
-``get_tags_query(name)``
-    The pack's own tags query for a language, as source text, or ``None``. There are no
-    ``.scm`` files in the wheel — the patterns are compiled into the same native library
-    that contains no grammars, which is exactly why they survive an offline install when
-    the grammars do not. 279 of the 371 languages have one as of pack 1.28 (71 before it).
-
-``configure(PackConfig(...))`` / ``prefetch([...])``
-    Apply cache and language configuration without downloading, and download-then-load.
-    Both act on the pack's single process-global registry, which is why
-    :func:`configure_pack` is called once when a parser is built rather than per document.
+The wheel exposes canonical names through ``SupportedLanguage`` and query text through
+``get_tags_query`` without network access. Each worker gets its own ``Pack``.
+``downloaded_languages()`` lists the cache by file name. Only ``language_cache_only()``
+loads native code here, checking the library against its digest without a download.
+Only an explicit pre-seed may reach the network.
 
 The manifest URL has no field on ``PackConfig``; the only hook the native library reads is
 the environment variable :data:`MANIFEST_URL_ENV`, confirmed by symbol inspection and by
@@ -81,16 +50,18 @@ from __future__ import annotations
 import difflib
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, get_args
 
 from manicule.core.errors import ConfigError, ManiculeError
 
 if TYPE_CHECKING:
-    from tree_sitter import Parser, Query
+    from tree_sitter import Language, Parser, Query
+    from tree_sitter_language_pack import Pack, PackConfig
 
 __all__ = [
     "DECLARED_LANGUAGES",
@@ -124,6 +95,7 @@ __all__ = [
 ]
 
 _supported: frozenset[str] | None = None
+_config: PackConfig | None = None
 _default_cache_dir: str | None = None
 _pack_layout: tuple[str, ...] | None = None
 
@@ -386,10 +358,9 @@ class GrammarUnusableError(GrammarUnavailableError):
     A distinct failure from an absent grammar, and one that is invisible without this class.
     ``downloaded_languages()`` reports a language whose library file exists, whatever that file
     contains — so a truncated download, a library built for another platform, or a bundle
-    copied from an x86 machine to an Apple Silicon one all report as *present* and then fail at
-    ``get_parser`` with ``Language 'python' not found``. That message reads as a routing
-    mistake, and left unhandled it reaches the parser chain as an ordinary exception, which
-    advances the chain — so the document is offered to whatever comes next.
+    copied from an x86 machine to an Apple Silicon one can all appear present before the
+    cache-only lookup fails. Letting that exception advance the chain would offer the file
+    to the plain-text parser.
 
     A subclass rather than a sibling, so that everything already written to stop on a missing
     grammar stops on an unusable one too. Only the ``reason`` differs, because only the remedy
@@ -499,48 +470,56 @@ def scope_separator(language: str) -> str:
     return SCOPE_SEPARATORS.get(language, DEFAULT_SCOPE_SEPARATOR)
 
 
+@dataclass(slots=True)
+class _Registry:
+    config: PackConfig | None
+    pack: Pack
+    parsers: dict[str, Parser] = field(default_factory=dict)
+    queries: dict[str, Query | None] = field(default_factory=dict)
+
+
+class _Worker(threading.local):
+    registry: _Registry | None = None
+
+
+_worker = _Worker()
+
+
+def _registry() -> _Registry:
+    """The Python binding requires each Pack to be used and dropped on its creating thread.
+
+    Only the configuration crosses threads. Replacing it invalidates every worker's
+    parsers and queries on next use, even for a reset to the same cache directory.
+    """
+    import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra
+
+    config = _config
+    registry = _worker.registry
+    if registry is None or registry.config is not config:
+        registry = _Registry(config, pack.pack_with_config(config))
+        _worker.registry = registry
+    return registry
+
+
 def cache_directory() -> Path:
     """Where the pack keeps grammars for the running configuration."""
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
-
-    return Path(pack.cache_dir())
+    return Path(_registry().pack.cache_dir())
 
 
 def library_layout() -> tuple[str, ...]:
-    """What the pack appends to a configured cache directory to reach its libraries.
+    """Measure what the installed pack appends to a cache root, using an isolated handle."""
+    import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra
 
-    **Measured against the installed pack, never derived from its version.** This is upstream's
-    layout rule, and a copy of it here is what goes wrong on the release that changes it — which
-    is precisely what happened. Through 1.14 a configured directory *was* the library directory
-    and this is empty; from 1.15 the pack appends ``tree-sitter-language-pack/v<release>/libs``
-    to whatever it is given.
-
-    The measurement is one ``configure`` against a scratch directory, memoized for the process,
-    and it **puts the pack back on the directory it was reading first**. Leaving it pointed at a
-    scratch directory that is then deleted would make every later ``is_available`` answer
-    ``False`` for grammars sitting right there — the failure this module already guards against
-    in :func:`configure_pack`, reintroduced by the thing measuring the guard.
-    """
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
-
-    global _pack_layout  # noqa: PLW0603 - a one-shot cache of an immutable property
+    global _pack_layout  # noqa: PLW0603 - immutable for this pack release
     if _pack_layout is None:
-        before = Path(pack.cache_dir())
         with tempfile.TemporaryDirectory(prefix="manicule-pack-layout-") as directory:
-            base = Path(directory)
-            pack.configure(pack.PackConfig(cache_dir=directory, languages=[]))
-            resolved = Path(pack.cache_dir())
-            _pack_layout = resolved.relative_to(base).parts if resolved.is_relative_to(base) else ()
-        pack.configure(
-            pack.PackConfig(
-                cache_dir=_without_layout(before, _pack_layout), languages=list(DECLARED_LANGUAGES)
-            )
-        )
+            probe = pack.pack_with_config(pack.PackConfig(cache_dir=directory))
+            _pack_layout = Path(probe.cache_dir()).relative_to(directory).parts
     return _pack_layout
 
 
 def _without_layout(resolved: Path, layout: tuple[str, ...]) -> str:
-    """``resolved`` with the pack's layout removed, which is what ``configure`` takes."""
+    """``resolved`` with the pack's layout removed, which is what ``PackConfig`` takes."""
     parts = resolved.parts
     if layout and parts[-len(layout) :] == layout:
         return str(Path(*parts[: -len(layout)]))
@@ -553,20 +532,10 @@ def _base_of(resolved: Path) -> str:
 
 
 def _default_configure_base() -> str:
-    """The pack's own per-user cache directory, as ``configure`` would take it.
-
-    Read while the pack is still on its default rather than recomputed: the path carries the
-    release and the platform's cache convention, and deriving it would duplicate upstream's
-    rules. What is stripped from it is measured the same way — see :func:`library_layout`.
-    Reading it on the first call is safe because every override manicule applies goes through
-    :func:`configure_pack`.
-    """
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
-
+    """Capture the original cache root even if HOME or XDG_CACHE_HOME later changes."""
     global _default_cache_dir  # noqa: PLW0603 - a one-shot cache of an immutable value
     if _default_cache_dir is None:
-        resolved = Path(pack.cache_dir())
-        _default_cache_dir = _base_of(resolved)
+        _default_cache_dir = _base_of(cache_directory())
     return _default_cache_dir
 
 
@@ -581,12 +550,9 @@ def configure_pack(
     Both overrides exist for deployments rather than for taste: a container image wants the
     cache inside the image, and an air-gapped site wants the manifest on its own mirror.
 
-    Passing ``None`` for either restores the pack's default, and doing so takes explicit
-    work: the pack's own configuration call is **additive**, so handing it a null cache
-    directory leaves the previous override in force rather than clearing it. "The default"
-    therefore means the directory the pack reported before this module changed anything,
-    captured once. It matters because the pack keeps one registry per process, so a call
-    that meant to reset would otherwise silently inherit whatever ran before it.
+    A fresh handle drops the previous registry. Keep the original per-user cache as
+    the default and accept both a root and the library directory returned by
+    :func:`cache_directory` so that reading back the configuration is idempotent.
 
     Args:
         languages: The declared set, recorded with the pack so its own prefetch entry points
@@ -602,39 +568,16 @@ def configure_pack(
         os.environ.pop(MANIFEST_URL_ENV, None)
     else:
         os.environ[MANIFEST_URL_ENV] = manifest_url
-    pack.configure(
-        pack.PackConfig(
-            # The default is passed back explicitly rather than as ``None``. The pack reads
-            # an absent ``cache_dir`` as "keep whatever is already in force", so a call
-            # meaning "go back to the default" would silently keep the previous override —
-            # and every later call would then report the languages of a directory nobody
-            # asked for. Verified against the installed pack, not assumed, and re-verified
-            # against 1.15: still true there.
-            #
-            # What changed at 1.15 is the *kind* of path this takes. It is the directory the
-            # pack builds its layout under, not the directory the libraries end up in — so
-            # `_base_of` strips the layout when a caller hands back what `cache_directory()`
-            # reported. That makes the round trip idempotent, which is the property everything
-            # here relied on when the two paths were the same: a caller that reads where the
-            # grammars are and configures the pack there gets the directory it named. A
-            # directory that does not already carry the layout is taken as the root to build it
-            # under, which is what a caller naming a fresh directory means.
-            cache_dir=_base_of(Path(cache_dir)) if cache_dir is not None else default_cache,
-            languages=list(languages),
-        )
+    global _config  # noqa: PLW0603 - publish one configuration to all workers
+    _config = pack.PackConfig(
+        cache_dir=_base_of(cache_dir) if cache_dir is not None else default_cache,
+        languages=list(languages),
     )
-    # The compiled query and parser caches are keyed by language, not by cache directory, so
-    # a grammar loaded under the previous configuration would otherwise outlive it and this
-    # module would report a language as available that the new cache does not contain.
-    _PARSERS.clear()
-    _QUERIES.clear()
 
 
 def is_available(language: str) -> bool:
     """Whether ``language``'s grammar is in the cache, checked without any network access."""
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
-
-    return language in set(pack.downloaded_languages())
+    return language in set(_registry().pack.downloaded_languages())
 
 
 def missing_grammars(languages: Sequence[str]) -> tuple[str, ...]:
@@ -644,9 +587,7 @@ def missing_grammars(languages: Sequence[str]) -> tuple[str, ...]:
     *configured* cache directory rather than the per-user default, because those differ on
     exactly the deployments that care — and what :func:`prefetch` acts on.
     """
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
-
-    present = set(pack.downloaded_languages())
+    present = set(_registry().pack.downloaded_languages())
     return tuple(sorted(language for language in languages if language not in present))
 
 
@@ -730,13 +671,7 @@ def prefetch(languages: Sequence[str], *, bundle_dir: Path | None = None) -> tup
 
     _fetch(absent, bundle_dir)
 
-    # The pack's own prefetch returns without error for a language it has already loaded into
-    # its process-global registry, **even when the configured cache does not contain it** —
-    # observed, not assumed. So a container build that loads one Python file and then
-    # pre-seeds into an image directory is told it succeeded and ships an image with no
-    # grammars in it, and the failure surfaces on an air-gapped host as a refusal to parse
-    # code that worked on the machine that built it. Asking the cache afterwards costs a
-    # directory listing and turns that into an error where it can still be acted on.
+    # Check the actual cache before shipping an image, even if the download reported success.
     still_missing = missing_grammars(absent)
     if still_missing:
         detail = (
@@ -771,7 +706,7 @@ def _fetch(languages: Sequence[str], bundle_dir: Path | None) -> None:
     attempts = len(delays) + 1
     for attempt in range(1, attempts + 1):
         try:
-            pack.prefetch(list(languages))
+            _registry().pack.prefetch(list(languages))
         except (pack.Error, OSError, RuntimeError) as exc:
             # RuntimeError is in this tuple because the native layer maps some download failures
             # to the pack's own exception hierarchy and others to a bare RuntimeError; catching
@@ -808,10 +743,6 @@ def _fetch_failure(languages: Sequence[str], detail: str, bundle_dir: Path | Non
     )
 
 
-_PARSERS: dict[str, Parser] = {}
-_QUERIES: dict[str, Query | None] = {}
-
-
 def load_parser(language: str) -> Parser:
     """A parser for ``language``, or a refusal if its grammar is not cached.
 
@@ -819,7 +750,7 @@ def load_parser(language: str) -> Parser:
         language: A declared, validated language key.
 
     Returns:
-        The pack's parser for that grammar, cached per language for the life of the process.
+        A tree-sitter parser cached per language on the current worker.
 
     Raises:
         GrammarUnavailableError: The grammar is not in the cache. Checked before the pack is
@@ -829,19 +760,29 @@ def load_parser(language: str) -> Parser:
             offline bundle makes reachable, since a bundle is the one artifact that can put a
             library built for another platform on this machine.
     """
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
+    from tree_sitter import Parser  # noqa: PLC0415 - a parsing extra
 
-    cached = _PARSERS.get(language)
+    # Keep only the dictionary in this frame. An exception can carry the traceback to
+    # another thread, which must never own the final reference to a worker's Pack.
+    parsers = _registry().parsers
+    cached = parsers.get(language)
     if cached is not None:
         return cached
+    parser = Parser(_cached_language(language))
+    parsers[language] = parser
+    return parser
+
+
+def _cached_language(language: str) -> Language:
+    """Refuse missing and unusable grammars without allowing a fallback download."""
+    import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra
+
     if not is_available(language):
         raise GrammarUnavailableError(language)
     try:
-        parser = pack.get_parser(language)
-    except (pack.Error, OSError) as exc:
+        return _registry().pack.language_cache_only(language)
+    except (pack.Error, OSError, RuntimeError) as exc:
         raise GrammarUnusableError(language, str(exc)) from exc
-    _PARSERS[language] = parser
-    return parser
 
 
 def tags_query_source(language: str) -> str | None:
@@ -859,7 +800,7 @@ def tags_query_source(language: str) -> str | None:
 def tags_query(language: str) -> Query | None:
     """The pack's tags query for ``language``, compiled, or ``None`` if it has none.
 
-    Compiled once per process because compiling is the expensive part, while running it over
+    Compiled once per worker because compiling is the expensive part, while running it over
     a tree is not.
 
     Raises:
@@ -870,21 +811,15 @@ def tags_query(language: str) -> Query | None:
             symbol lookup reaching the pack directly would otherwise turn a broken library into
             an exception with no language in it.
     """
-    import tree_sitter_language_pack as pack  # noqa: PLC0415 - lazy, see module docstring
     from tree_sitter import Query  # noqa: PLC0415 - lazy, see module docstring
 
-    if language in _QUERIES:
-        return _QUERIES[language]
+    queries = _registry().queries
+    if language in queries:
+        return queries[language]
     source = tags_query_source(language)
     if source is None:
-        _QUERIES[language] = None
+        queries[language] = None
         return None
-    if not is_available(language):
-        raise GrammarUnavailableError(language)
-    try:
-        grammar = pack.get_language(language)
-    except (pack.Error, OSError) as exc:
-        raise GrammarUnusableError(language, str(exc)) from exc
-    query = Query(grammar, source)
-    _QUERIES[language] = query
+    query = Query(_cached_language(language), source)
+    queries[language] = query
     return query
