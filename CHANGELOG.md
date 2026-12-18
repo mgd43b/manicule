@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.36](https://github.com/mgd43b/manicule/compare/v0.2.35...v0.2.36) (2026-12-18)
+
+
+### Features
+
+* prepare pinned git-site publications and preserve exact file routes ([#611](https://github.com/mgd43b/manicule/issues/611)) ([d73018c](https://github.com/mgd43b/manicule/commit/d73018c92a34cda0fe78c3b402d39b86dfc15e7c))
+
+
+### Bug Fixes
+
+* **deps:** bump astral-sh/uv ([#606](https://github.com/mgd43b/manicule/issues/606)) ([ce15014](https://github.com/mgd43b/manicule/commit/ce1501428103600a6bc14f3ce7962924a30dbb03))
+* **deps:** bump huggingface-hub ([#605](https://github.com/mgd43b/manicule/issues/605)) ([3b583b3](https://github.com/mgd43b/manicule/commit/3b583b3f87061ba3cf7366f69e51dee616c6a4ac))
+* **deps:** bump the runtime group with 5 updates ([#609](https://github.com/mgd43b/manicule/issues/609)) ([4d537ec](https://github.com/mgd43b/manicule/commit/4d537ecf1cb18a52f7adb6168d00b3ae66ab5c29))
+
 ## [0.2.35](https://github.com/mgd43b/manicule/compare/v0.2.34...v0.2.35) (2026-12-09)
 
 
