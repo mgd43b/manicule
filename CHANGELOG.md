@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.38](https://github.com/mgd43b/manicule/compare/v0.2.37...v0.2.38) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** bump astral-sh/uv ([#616](https://github.com/mgd43b/manicule/issues/616)) ([69214f3](https://github.com/mgd43b/manicule/commit/69214f3c2a54ed0ada3eefa4c2f022de49284f1a))
+* **deps:** bump the runtime group with 4 updates ([#618](https://github.com/mgd43b/manicule/issues/618)) ([0c98bad](https://github.com/mgd43b/manicule/commit/0c98badb26e495601bc69d7ec5da3ac94a613c06))
+* **parsers:** migrate offline grammars to tree-sitter-language-pack 2.1.1 ([#613](https://github.com/mgd43b/manicule/issues/613)) ([586bd8b](https://github.com/mgd43b/manicule/commit/586bd8b71baa561ab0a544e5104d59ca73e61343))
+
 ## [0.2.37](https://github.com/mgd43b/manicule/compare/v0.2.36...v0.2.37) (2026-12-18)
 
 
