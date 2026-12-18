@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import metadata
@@ -710,6 +711,39 @@ def test_the_grammar_pack_is_still_distributed_under_a_permissive_license() -> N
 
 
 # --- the pack's cache layout ------------------------------------------------------------------
+
+
+def test_layout_probe_accepts_a_canonicalized_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pack may spell a symlinked temporary directory by its real path."""
+    expected = grammars.library_layout()
+    alias = tmp_path / "alias"
+    root = tmp_path / "real"
+    root.mkdir()
+    alias.symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(alias))
+    monkeypatch.setattr(grammars, "_pack_layout", None)
+    original = _installed_pack().cache_dir
+
+    def canonical(handle: object) -> str:
+        return str(Path(original(handle)).resolve())
+
+    monkeypatch.setattr(_installed_pack(), "cache_dir", canonical)
+    assert grammars.library_layout() == expected
+
+
+def test_layout_probe_tolerates_libraries_outside_the_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An external directory has no relative layout to append or strip."""
+    monkeypatch.setattr(grammars, "_pack_layout", None)
+
+    def external(_handle: object) -> str:
+        return str(tmp_path)
+
+    monkeypatch.setattr(_installed_pack(), "cache_dir", external)
+    assert grammars.library_layout() == ()
 
 
 def test_configuring_the_pack_with_its_own_reported_directory_does_not_move_it() -> None:

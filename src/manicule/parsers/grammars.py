@@ -514,7 +514,10 @@ def library_layout() -> tuple[str, ...]:
     if _pack_layout is None:
         with tempfile.TemporaryDirectory(prefix="manicule-pack-layout-") as directory:
             probe = pack.pack_with_config(pack.PackConfig(cache_dir=directory))
-            _pack_layout = Path(probe.cache_dir()).relative_to(directory).parts
+            # A pack can canonicalize a symlinked temp root (e.g. /var on macOS).
+            base = Path(directory).resolve()
+            resolved = Path(probe.cache_dir()).resolve()
+            _pack_layout = resolved.relative_to(base).parts if resolved.is_relative_to(base) else ()
     return _pack_layout
 
 
