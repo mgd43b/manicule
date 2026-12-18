@@ -768,6 +768,7 @@ def released() -> Generator[None]:
     written as plain columns, and no probe."""
     chooser = docstore_module.choose_lexical_plan
     probe = docstore_module.needs_scope_probe
+    scoped = docstore_module.SEARCH_SQL_SCOPED
     rowids = docstore_module.MAX_ROWID_DOCUMENTS
     plain = docstore_module._FILTERS_NOT_TO_SEEK_ON  # pyright: ignore[reportPrivateUsage]
 
@@ -779,6 +780,7 @@ def released() -> Generator[None]:
 
     docstore_module.choose_lexical_plan = always_direct
     docstore_module.needs_scope_probe = never_probe
+    docstore_module.SEARCH_SQL_SCOPED = SEARCH_SQL
     docstore_module.MAX_ROWID_DOCUMENTS = 0
     docstore_module._FILTERS_NOT_TO_SEEK_ON = frozenset()  # pyright: ignore[reportPrivateUsage]
     try:
@@ -786,6 +788,7 @@ def released() -> Generator[None]:
     finally:
         docstore_module.choose_lexical_plan = chooser
         docstore_module.needs_scope_probe = probe
+        docstore_module.SEARCH_SQL_SCOPED = scoped
         docstore_module.MAX_ROWID_DOCUMENTS = rowids
         docstore_module._FILTERS_NOT_TO_SEEK_ON = plain  # pyright: ignore[reportPrivateUsage]
 

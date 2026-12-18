@@ -20,7 +20,13 @@ from manicule.core.retrieval import Filter
 from manicule.plugins.registry import discover
 from manicule.storage import docstore as docstore_module
 from manicule.storage.docstore import DEFAULT_WORKSPACE, SqliteDocStore
-from manicule.storage.fts import SEARCH_SQL, SEARCH_SQL_DOCUMENT_FIRST, SEARCH_SQL_RANKED
+from manicule.storage.fts import (
+    MAX_ROWID_DOCUMENTS,
+    SEARCH_SQL,
+    SEARCH_SQL_DOCUMENT_FIRST,
+    SEARCH_SQL_RANKED,
+    SEARCH_SQL_SCOPED,
+)
 from tests.benchmarks import thread_duplication
 from tests.benchmarks.lexical_questions import Asked, index_docs, run_docs
 from tests.benchmarks.test_thread_duplication_benchmark import CountingEmbedder
@@ -70,9 +76,11 @@ def test_a_heading_is_asked_once_and_only_when_its_text_is_unique(tmp_path: Path
 def test_a_heading_weight_changes_every_statement_the_store_may_choose_and_restores_them() -> None:
     with heading_weight(1.0):
         assert docstore_module.SEARCH_SQL.count("bm25(chunks_fts, 1.0, 1.0)") == 2
+        assert docstore_module.SEARCH_SQL_SCOPED.count("bm25(chunks_fts, 1.0, 1.0)") == 2
         assert docstore_module.SEARCH_SQL_DOCUMENT_FIRST.count("bm25(chunks_fts, 1.0, 1.0)") == 2
         assert docstore_module.SEARCH_SQL_RANKED.count("'bm25(1.0, 1.0)'") == 1
     assert docstore_module.SEARCH_SQL == SEARCH_SQL
+    assert docstore_module.SEARCH_SQL_SCOPED == SEARCH_SQL_SCOPED
     assert docstore_module.SEARCH_SQL_DOCUMENT_FIRST == SEARCH_SQL_DOCUMENT_FIRST
     assert docstore_module.SEARCH_SQL_RANKED == SEARCH_SQL_RANKED
 
@@ -95,7 +103,12 @@ async def test_a_changed_heading_weight_reaches_the_statement_a_search_actually_
     scope = Filter(
         workspace_ids=frozenset({DEFAULT_WORKSPACE}), document_ids=frozenset({document.id})
     )
-    searches = [("alpha", None), ("alpha beta", None), ("alpha beta", scope)]
+    listed = scope.model_copy(
+        update={
+            "document_ids": frozenset({document.id, *(str(n) for n in range(MAX_ROWID_DOCUMENTS))})
+        }
+    )
+    searches = [("alpha", None), ("alpha beta", None), ("alpha beta", scope), ("alpha", listed)]
 
     shipped = [(await store.search_lexical(text, 5, scope_))[0].score for text, scope_ in searches]
     with heading_weight(1.0):

@@ -60,6 +60,7 @@ from manicule.storage.fts import (
     SEARCH_SQL,
     SEARCH_SQL_DOCUMENT_FIRST,
     SEARCH_SQL_RANKED,
+    SEARCH_SQL_SCOPED,
     LexicalPlan,
     choose_lexical_plan,
     escape_match_query,
@@ -1737,8 +1738,11 @@ class SqliteDocStore(
                 narrowed=predicates.narrowed,
                 workspace_share=share,
             )
+            large_scope = scoped > MAX_ROWID_DOCUMENTS or (
+                scoped_chunks is not None and scoped_chunks > MAX_ROWID_CHUNKS
+            )
             templates = {
-                LexicalPlan.DIRECT: SEARCH_SQL,
+                LexicalPlan.DIRECT: SEARCH_SQL_SCOPED if large_scope else SEARCH_SQL,
                 LexicalPlan.RANKED: SEARCH_SQL_RANKED,
                 LexicalPlan.DOCUMENT_FIRST: SEARCH_SQL_DOCUMENT_FIRST,
             }

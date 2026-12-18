@@ -43,7 +43,9 @@ SAME = "service network " + " ".join(f"term{i}" for i in range(14)) + " NOW"
 CHANGED = "What is NOW service?"
 
 
-async def seed(store: SqliteDocStore) -> tuple[str, dict[str, Chunk]]:
+async def seed(
+    store: SqliteDocStore, *, distractor: str = "service NOW Workspace"
+) -> tuple[str, dict[str, Chunk]]:
     """Include an overlap, a manual-only member and four forbidden matches."""
     other = SqliteDocStore(store.engine, workspace_id="other")
     await other.ensure_workspace()
@@ -59,10 +61,10 @@ async def seed(store: SqliteDocStore) -> tuple[str, dict[str, Chunk]]:
     for owner, source, name, words in (
         (store, "manual", "extra", "service NOW"),
         (store, "fixture", "expanded", "Workspace"),
-        (store, "fixture", "deleted", "service NOW Workspace"),
-        (store, "restricted", "private", "service NOW Workspace"),
-        (other, "fixture", "foreign", "service NOW Workspace"),
-        (store, "outside", "outside", "service NOW Workspace"),
+        (store, "fixture", "deleted", distractor),
+        (store, "restricted", "private", distractor),
+        (other, "fixture", "foreign", distractor),
+        (store, "outside", "outside", distractor),
     ):
         doc = make_document(source, name, workspace_id=owner.workspace_id)
         await owner.upsert_document(doc)
