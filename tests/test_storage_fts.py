@@ -31,6 +31,7 @@ from manicule.storage.fts import (
     INTEGRITY_CHECK_FTS,
     MAX_MATCH_WORDS,
     MAX_RANKED_TERMS,
+    MAX_ROWID_DOCUMENTS,
     MAX_SCOPED_CHUNKS,
     MAX_SCOPED_DOCUMENTS,
     MIN_RANKED_SHARE,
@@ -850,6 +851,15 @@ async def test_the_id_budget_is_inclusive_and_either_side_returns_the_same_rows(
     assert await _search(store, scope) == crowded.allowed
 
     assert chosen == [LexicalPlan.DIRECT if over else LexicalPlan.DOCUMENT_FIRST]
+
+
+async def test_large_list_rechecks_even_stale_members_before_limit(
+    store: SqliteDocStore, engine: AsyncEngine
+) -> None:
+    crowded = await _crowded(store, engine)
+    # Include the foreign, deleted and pending ids directly, bypassing collection resolution.
+    scope = _scope(crowded, MAX_ROWID_DOCUMENTS)
+    assert await _search(store, scope) == crowded.allowed
 
 
 async def test_a_single_word_in_a_small_scope_is_walked_document_first_too(

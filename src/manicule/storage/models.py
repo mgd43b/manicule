@@ -1138,6 +1138,7 @@ class Chunk(Base):
     __table_args__ = (
         UniqueConstraint("document_id", "position", name="uq_chunks_document_id_position"),
         Index("ix_chunks_kind", "kind"),
+        Index("ix_chunks_seq_document_id", "seq", "document_id"),
         CheckConstraint("position >= 0 AND token_count >= 0", name="counts_are_not_negative"),
     )
 

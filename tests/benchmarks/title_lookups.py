@@ -136,7 +136,12 @@ from manicule.chunking import breadcrumb
 from manicule.cli.render import console
 from manicule.core.retrieval import ConfidenceBand
 from manicule.storage import docstore as docstore_module
-from manicule.storage.fts import SEARCH_SQL, SEARCH_SQL_DOCUMENT_FIRST, SEARCH_SQL_RANKED
+from manicule.storage.fts import (
+    SEARCH_SQL,
+    SEARCH_SQL_DOCUMENT_FIRST,
+    SEARCH_SQL_RANKED,
+    SEARCH_SQL_SCOPED,
+)
 from tests.benchmarks import lexical_questions as lq
 from tests.benchmarks import thread_duplication
 from tests.benchmarks.thread_corpus import build_corpus
@@ -274,13 +279,19 @@ def copied(source: Path, target: Path) -> Path:
 def heading_weight(weight: float) -> Generator[None]:
     """Score the heading column at ``weight`` for the duration, through the store's statements.
 
-    The store chooses among three statements by the shape of the search (``choose_lexical_plan``),
+    The store chooses among the statements by the shape of the search (``choose_lexical_plan``),
     and each spells the weights itself, so the one the title lookups happen to take would
-    otherwise be the only one that moved. All three are changed, and each is checked to still
+    otherwise be the only one that moved. All are changed, and each is checked to still
     carry the weights this replaces.
     """
     changed = {
         "SEARCH_SQL": (SEARCH_SQL, SHIPPED_WEIGHTS, f"bm25(chunks_fts, 1.0, {weight})", 2),
+        "SEARCH_SQL_SCOPED": (
+            SEARCH_SQL_SCOPED,
+            SHIPPED_WEIGHTS,
+            f"bm25(chunks_fts, 1.0, {weight})",
+            2,
+        ),
         "SEARCH_SQL_DOCUMENT_FIRST": (
             SEARCH_SQL_DOCUMENT_FIRST,
             SHIPPED_WEIGHTS,

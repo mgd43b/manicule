@@ -676,6 +676,46 @@ SQLite 3.42.0 plans the plain id and source spelling like the anchored one, and 
 `(workspace_id, status)` index for the document lookup when a chunk-kind filter is present (a
 pre-existing plan this change leaves as it was). Versions below 3.42 are unmeasured.
 
+**Large collection searches (2026-12-18).** For more than 1,024 resolved documents, or
+when the multiword scope probe exceeds 4,096 chunks, the direct statement looks up each FTS
+rowid in `ix_chunks_seq_document_id`. This lets SQLite check the document ID before reading
+a chunk's text and embedding input. Both joins use `CROSS JOIN` to keep the order FTS,
+chunk index, document. Leaving the second join free let SQLite scan documents by workspace
+and status for every match. All eligibility checks precede the limit. The migration builds
+one ordinary index and leaves FTS, embeddings and deletion triggers alone.
+
+Run `python -m tests.benchmarks.scoped_fts` and repeat with `--candidate-first` to reverse
+the starting order. The benchmark alternates arms by query on the same migrated file.
+Each arm starts each query on a fresh SQLite connection and repeats it immediately.
+Both use the fast pipeline with the result cache disabled, a warmed bag-of-words embedder
+and an empty vector store. The expansion-only hit has to come from the second FTS pass.
+
+Medians in ms across four independent builds, two per starting order, on macOS with
+SQLite 3.53.1. Each build has 320,000 bulk chunks, 2% in scope, plus the glossary and
+scope checks. Each cell gives the previous direct statement → indexed lookup. The FTS
+columns measure cursor execution. Total retrieval includes collection resolution, query
+preparation, hydration, fusion and assembly.
+
+| Probe | First FTS pass | Second FTS pass | First total | Repeat FTS pass 1 | Repeat FTS pass 2 | Repeat total |
+|---|---:|---:|---:|---:|---:|---:|
+| Rare | 2.2 → 5.0 | — | 70.7 → 80.5 | 1.9 → 2.1 | — | 39.4 → 36.3 |
+| Broad | 204.7 → 207.6 | — | 268.4 → 258.7 | 344.5 → 240.4 | — | 388.6 → 297.6 |
+| Empty | 1.7 → 2.8 | — | 23.2 → 26.2 | 1.4 → 2.2 | — | 21.3 → 25.0 |
+| Glossary | 180.8 → 72.0 | 259.0 → 173.2 | 473.4 → 308.9 | 235.2 → 110.5 | 273.9 → 183.2 | 559.9 → 381.6 |
+
+The glossary query showed the clearest gain. First broad pass times varied widely and
+the rare and empty probes showed no consistent speedup. The OS cache was left intact.
+The process recorded 636–668 KiB of physical reads on whichever arm ran the first rare
+query and zero on every other retrieval. These timings cannot establish cold-disk latency.
+
+To measure the pages SQLite needed even with a warm OS cache, a separate run replayed each
+ranking statement on a fresh SQLite 3.51.0 shell connection with `.stats on`, `temp_store=MEMORY`
+and `mmap_size=0` so mapped pages could not bypass the counter. The broad query went from
+165,527 to 8,701 page cache misses. The two glossary passes went from 164,375 to 7,864 and
+164,830 to 8,146. Rare went from 70 to 72 and empty stayed at 57. Pages were 4 KiB. The new
+index occupied 15.75 MiB for 320,011 chunks with 1,607 documents in the resolved scope.
+The timed runs above used the normal memory mapping settings.
+
 **It changes no identity.** The match is built at query time from the text the leg was given:
 the FTS5 index, its tokenizer, every fingerprint and the `PipelineIdentity` are unchanged, and
 nothing needs rebuilding. Like the `bm25()` column weights, the match rule belongs to the store's

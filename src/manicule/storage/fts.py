@@ -167,18 +167,20 @@ bare ``integrity-check`` passes; this form raises. A silently empty lexical inde
 hybrid retrieval while every health check reports green.
 """
 
-SEARCH_SQL = """
+_DIRECT_SQL = """
 SELECT c.id AS chunk_id, bm25(chunks_fts, 1.0, 0.4) AS rank_score
 FROM chunks_fts
-JOIN chunks c ON c.seq = chunks_fts.rowid
-JOIN documents d ON d.id = c.document_id
+{join} chunks c{index} ON c.seq = chunks_fts.rowid
+{join} documents d ON d.id = c.document_id
 WHERE chunks_fts MATCH :match
   AND d.deleted_at IS NULL
   AND d.status = 'indexed'
-  {extra}
+  {{extra}}
 ORDER BY bm25(chunks_fts, 1.0, 0.4)
 LIMIT :limit
 """
+
+SEARCH_SQL = _DIRECT_SQL.format(join="JOIN", index="")
 """One statement, so ``LIMIT`` applies *after* the joins and filters.
 
 Running ``MATCH … LIMIT k`` first and filtering afterwards silently returns fewer than ``k``
@@ -199,6 +201,19 @@ carries, which adds the source's hierarchy and the document's title. Round 5 of
 ``bm25()`` returns a *negative* number and a better match is more negative, so the ordering is
 ascending. Its first argument must be the table's real name — it is parsed as a column
 reference, so a query that aliases the FTS table fails with ``no such column``.
+"""
+
+SEARCH_SQL_SCOPED = _DIRECT_SQL.format(
+    join="CROSS JOIN", index=" INDEXED BY ix_chunks_seq_document_id"
+)
+"""Check document membership using the narrow (seq, document_id) index.
+
+SQLite normally seeks straight to the chunk table, which holds both text and embed_text.
+With the index it can defer that seek until it needs a chunk column outside the index.
+Even a rare term pays only for its matches, without enumerating the chunks of a large scope.
+
+Both joins must stay in order. Otherwise SQLite can walk the workspace by status for each
+FTS match before looking up its chunk.
 """
 
 SEARCH_SQL_RANKED = """
@@ -589,6 +604,7 @@ __all__ = [
     "SEARCH_SQL",
     "SEARCH_SQL_DOCUMENT_FIRST",
     "SEARCH_SQL_RANKED",
+    "SEARCH_SQL_SCOPED",
     "LexicalPlan",
     "choose_lexical_plan",
     "create_fts",

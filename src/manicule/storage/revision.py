@@ -18,7 +18,7 @@ from sqlalchemy import text
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
 
-HEAD_REVISION: Final = "bc4d7a216e95"
+HEAD_REVISION: Final = "d82361b49fa7"
 """The newest migration in ``migrations/versions``. Update it with every new migration."""
 
 
