@@ -1013,11 +1013,18 @@ know (measured: `retrieval.md` §4.1):
 
 The probe is a hint to choose a statement and never a restriction: every statement carries every
 predicate before `LIMIT`. Equal scores have no specified order in any of the three. Separately,
-a list of ids or sources is written `+d.id IN (...)` and `+d.source IN (...)` in the first two,
-which forbids SQLite to seek on them: beside the join's own `d.id = c.document_id`, SQLite 3.50.4
-otherwise ran one seek per listed id, or one scan of the source, for every matching chunk (it
-plans them the same way on 3.42.0, where the spelling changes nothing). The weights, the tokenizer
-and the table-wide `rank` setting are untouched.
+the MATCH-driven statements check `+c.document_id IN (...)` before fetching the document,
+and `+d.source IN (...)` on the joined row. Unary plus keeps the source or id list from
+displacing the primary-key lookup. For a multiword direct search with at most 1,024 listed
+documents and 4,096 scoped chunks, the covering chunk index supplies the eligible rowids
+inside the ranking statement. Testing `+chunks_fts.rowid` against that set skips even the
+chunk lookup for out-of-scope matches. The probe stops one past the budget. The ranking
+statement always reads the complete scope and uses the same weights and tokenizer.
+
+A collection search reads rule matches and explicit members separately with `UNION ALL`.
+The manual branch excludes overlaps before the combined limit, so a duplicate cannot
+crowd out a member or mask an over-limit collection. Both branches check workspace and
+liveness. A source rule can use the existing workspace/source index on every request.
 
 **Tokenizer: `porter unicode61 remove_diacritics 2`.**
 

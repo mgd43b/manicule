@@ -22,7 +22,18 @@ import unicodedata
 import uuid
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
-from sqlalchemy import ColumnElement, Select, and_, delete, false, func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    CompoundSelect,
+    Select,
+    and_,
+    delete,
+    false,
+    func,
+    insert,
+    or_,
+    select,
+)
 from sqlalchemy.exc import IntegrityError
 
 from manicule.core.errors import NameInUseError, UnknownEntityError
@@ -30,7 +41,7 @@ from manicule.core.organization import Collection, CollectionRule, Tag
 from manicule.storage import models
 from manicule.storage.engine import admitted_writer
 from manicule.storage.rows import to_document
-from manicule.storage.scoped import WorkspaceScoped
+from manicule.storage.scoped import WorkspaceScoped, after_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -255,9 +266,10 @@ class CollectionsMixin(WorkspaceScoped):
                 .all()
             )
             added = [document_id for document_id in wanted if document_id not in already]
-            for document_id in added:
-                session.add(
-                    models.CollectionDocument(collection_id=collection_id, document_id=document_id)
+            if added:
+                await session.execute(
+                    insert(models.CollectionDocument),
+                    [{"collection_id": collection_id, "document_id": doc} for doc in added],
                 )
             return len(added)
 
@@ -310,9 +322,7 @@ class CollectionsMixin(WorkspaceScoped):
                     await session.execute(
                         select(models.Document)
                         .where(
-                            models.Document.workspace_id == self._workspace_id,
-                            models.Document.deleted_at.is_(None),
-                            self._membership_clause(row),
+                            models.Document.id.in_(self._member_query(row)),
                             *(() if readers is None else (readable(readers),)),
                         )
                         .order_by(models.Document.created_at.desc(), models.Document.id)
@@ -338,21 +348,32 @@ class CollectionsMixin(WorkspaceScoped):
             row = await self._collection(session, collection_id)
             if row is None:
                 return set()
-            return set(
-                (
-                    await session.execute(
-                        select(models.Document.id)
-                        .where(
-                            models.Document.workspace_id == self._workspace_id,
-                            models.Document.deleted_at.is_(None),
-                            self._membership_clause(row),
-                        )
-                        .limit(limit)
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            ids = await session.scalars(self._member_query(row).limit(limit))
+            return set(ids)
+
+    def _member_query(
+        self, row: models.Collection
+    ) -> Select[tuple[str]] | CompoundSelect[tuple[str]]:
+        """Seek manual members and rule matches independently, with one shared limit.
+
+        An OR across the join table and source made SQLite walk the whole workspace.
+        Exclude overlaps on the manual side so UNION ALL can stream and stop at the
+        refusal threshold. UNION would build a distinct set of every match first.
+        """
+        live = select(models.Document.id).where(
+            models.Document.workspace_id == self._workspace_id,
+            models.Document.deleted_at.is_(None),
+        )
+        member = models.CollectionDocument
+        manual = select(member.document_id).where(member.collection_id == row.id)
+        listed = live.where(models.Document.id == member.document_id)
+        rule = _rule_of(row)
+        if rule is None:
+            return manual.where(listed.exists())
+        matches = rule_clause(rule)
+        return live.where(matches).union_all(
+            manual.where(listed.where(matches.is_not(True)).exists())
+        )
 
     async def collections_for(self, document_id: str) -> Sequence[Collection]:
         """Every collection holding this document, by hand or by rule.
@@ -631,8 +652,11 @@ class TagsMixin(WorkspaceScoped):
                 .all()
             )
             added = [tag_id for tag_id in wanted if tag_id not in already]
-            for tag_id in added:
-                session.add(models.DocumentTag(document_id=document_id, tag_id=tag_id))
+            if added:
+                await session.execute(
+                    insert(models.DocumentTag),
+                    [{"document_id": document_id, "tag_id": tag} for tag in added],
+                )
             return len(added)
 
     async def untag_document(self, document_id: str, tag_ids: Sequence[str]) -> int:
@@ -751,7 +775,7 @@ class TagsMixin(WorkspaceScoped):
                 await session.execute(
                     select(models.Tag.id).where(
                         models.Tag.id.in_(wanted),
-                        models.Tag.workspace_id == self._workspace_id,
+                        after_lookup(models.Tag.workspace_id) == self._workspace_id,
                     )
                 )
             )

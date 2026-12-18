@@ -468,7 +468,7 @@ async def test_a_document_id_containing_a_quote_cannot_break_the_filter(
 
 
 def test_the_predicates_are_spelled_so_the_join_cannot_seek_on_them() -> None:
-    """``+d.id`` and ``+d.source``: the same comparison, with SQLite forbidden to seek on it.
+    """``+c.document_id`` and ``+d.source``: membership checks that SQLite cannot seek on.
 
     Written as plain columns, a list of ids or sources beside the join's own ``d.id =
     c.document_id`` costs a seek per listed id, or a scan of the source, for every matching
@@ -487,7 +487,7 @@ def test_the_predicates_are_spelled_so_the_join_cannot_seek_on_them() -> None:
     assert predicates.clauses == (
         "AND d.workspace_id = :workspace_id",
         "AND +d.source IN (:d_source_0)",
-        "AND +d.id IN (:d_id_0, :d_id_1)",
+        "AND +c.document_id IN (:d_id_0, :d_id_1)",
         "AND d.media_type IN (:d_media_type_0)",
         "AND c.kind IN (:c_kind_0)",
         "AND c.lang IN (:c_lang_0)",
@@ -506,11 +506,11 @@ def test_the_document_first_statement_takes_its_document_list_as_written() -> No
     direct = predicates.text("{extra}")
     driven = predicates.text("{extra}", document_first=True)
 
-    assert "AND +d.id IN (:d_id_0)" in direct
+    assert "AND +c.document_id IN (:d_id_0)" in direct
     assert "AND d.id IN (:d_id_0)" in driven
-    assert "+d.id" not in driven
+    assert "+c.document_id" not in driven
     assert "AND +d.source IN (:d_source_0)" in driven
-    assert driven.replace("AND d.id IN", "AND +d.id IN") == direct
+    assert driven.replace("AND d.id IN", "AND +c.document_id IN") == direct
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,7 @@
 """What retrieval asks of a store beyond :class:`~manicule.core.protocols.DocStore`.
 
-Both are structural and both are **optional**, which is the point. A store that implements
-neither is a perfectly good document store; it simply changes how retrieval behaves around it,
-and in one direction only:
+These capabilities are structural and optional. A store can implement any subset.
+Two examples illustrate the fallback behavior.
 
 - Without :class:`SupportsLiveChunkCount`, the dense leg cannot measure how dilute the vector
   table is, so it starts at its over-fetch floor and lets the retry in ``docs/retrieval.md``
@@ -25,6 +24,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
 
     from manicule.core.embedding import IndexFingerprints
     from manicule.core.glossary import GlossaryEntry
@@ -46,6 +46,20 @@ class SupportsLiveChunkCount(Protocol):
     async def live_chunk_count(self) -> int:
         """Chunks of live, indexed documents in this store's workspace."""
         ...
+
+
+@runtime_checkable
+class SupportsLexicalReuse(Protocol):
+    """A store that can share an unchanged lexical ranking across two passes."""
+
+    def reuse_lexical(self, original: str, expanded: str) -> AbstractContextManager[None]: ...
+
+
+@runtime_checkable
+class SupportsMatchingDocumentIds(Protocol):
+    """A store that can probe the dense filter without hydrating documents."""
+
+    async def matching_document_ids(self, scope: Filter, *, limit: int) -> list[str]: ...
 
 
 @runtime_checkable
@@ -119,6 +133,8 @@ __all__ = [
     "GlossarySource",
     "SupportsDocumentCount",
     "SupportsIndexState",
+    "SupportsLexicalReuse",
     "SupportsLiveChunkCount",
+    "SupportsMatchingDocumentIds",
     "SupportsReadableTotals",
 ]

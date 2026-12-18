@@ -421,21 +421,31 @@ query. On a synthetic million-chunk index it was about 64 chunks for three commo
 for every one of those but the last, and where it applies the walk was 2 to 15 times faster
 (``docs/retrieval.md`` §4.1)."""
 
+MAX_ROWID_DOCUMENTS = 1024
+MAX_ROWID_CHUNKS = 4096
+"""Bound the extra work of mapping listed documents to FTS rowids for a direct search.
+
+The index on (document_id, position) also holds seq, the rowid. For selective scopes
+it is cheaper to read those integers once than to fetch a wide chunk for every match.
+Avoid building a corpus-sized set for a long list or a few very large documents.
+"""
+
 SCOPE_PROBE_LIMIT = MAX_SCOPED_CHUNKS + 1
 """How many chunk positions the probe fetches: one more than the budget, so "over" is visible."""
 
-SCOPE_PROBE_SQL = """
-SELECT count(*) FROM (
+SCOPED_ROWIDS_SQL = """
     SELECT c.seq
     FROM chunks c
     JOIN documents d ON d.id = c.document_id
     WHERE d.workspace_id = :workspace_id
       AND d.deleted_at IS NULL
       AND d.id IN ({ids})
-    LIMIT :probe_limit
-)
 """
-"""How many chunks, up to :data:`SCOPE_PROBE_LIMIT`, an explicit document list holds here.
+"""Both the size probe and the rowid filter must skip foreign and deleted documents."""
+
+# Only the constant subquery is spliced here. The ids and limit are bound parameters.
+SCOPE_PROBE_SQL = f"SELECT count(*) FROM ({SCOPED_ROWIDS_SQL} LIMIT :probe_limit)"  # noqa: S608
+"""How many chunks an explicit list holds here, up to one past the applicable budget.
 
 A hint for choosing a statement and nothing else. It reads no text and does not touch the
 lexical index, and it never limits or widens a result: the search that follows carries every
@@ -567,10 +577,13 @@ __all__ = [
     "FUNCTION_WORDS",
     "INTEGRITY_CHECK_FTS",
     "MAX_MATCH_WORDS",
+    "MAX_ROWID_CHUNKS",
+    "MAX_ROWID_DOCUMENTS",
     "MAX_SCOPED_CHUNKS",
     "MAX_SCOPED_DOCUMENTS",
     "MIN_RANKED_SHARE",
     "REBUILD_FTS",
+    "SCOPED_ROWIDS_SQL",
     "SCOPE_PROBE_LIMIT",
     "SCOPE_PROBE_SQL",
     "SEARCH_SQL",

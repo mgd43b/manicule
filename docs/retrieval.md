@@ -2197,9 +2197,43 @@ things that are not stages grows from three to four —
 — for the same reason as the other three. A stage that took one query and searched two would be a
 stage whose output could not be replayed from its input, which is exactly what §2.3 protects.
 
-The second pass costs a full second run of the pipeline, and it is paid only when an alias fires.
-`RetrievalTrace.glossary` records whether it did, so the cost is on the record rather than
-inferred from a latency that doubled.
+When an alias fires, the retriever times both passes separately in `RetrievalTrace.stages`
+and `expanded_stages`. The dense leg sees the expanded text and fusion runs again. SQLite can
+reuse the raw lexical ranking within this request when both texts compile to the same
+`MATCH` expression, with the same store, filter and depth. It checks the engine generation
+and the physical connection’s `PRAGMA data_version` to catch writes by another process.
+A different connection or revision forces a fresh ranking. This also works with L1 disabled.
+
+The glossary lookup probes the acronym and alias indexes independently, then checks each
+matching definition’s document against the live workspace, indexed status and caller’s
+filter. The same document predicates serve listing and the dense prefilter. The latter
+only needs an unordered set of ids up to one past the pushdown limit.
+
+#### Scoped expansion measurement
+
+Run `python -m tests.benchmarks.scoped_expansion` against each revision. For the baseline,
+use the same harness with the 0.2.36 `src` directory first on `PYTHONPATH`. The fixture has
+50,007 documents and 100,007 chunks across two workspaces. The rule and explicit additions
+select 504 live documents before reader checks. A bag-of-words embedder and in-memory
+cosine store cover the foreground documents. The 100,000 background chunks exercise SQLite
+only. These results measure the SQLite and pipeline changes on synthetic data.
+
+Median milliseconds over nine warm runs after one warmup, SQLite 3.53.1, Python 3.14,
+`fast`, SQLite query-only mode, retrieval cache disabled. Membership includes the SQL time
+in parentheses. Each pass includes the FTS time shown beside it. Total includes glossary
+lookup, merge, promotion and assembly. The medians are independent.
+
+| MATCH after expansion | Version | Membership (SQL) | Rankings | Pass 1 | FTS 1 | Pass 2 | FTS 2 | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Same | 0.2.36 | 6.65 (5.71) | 2 | 66.82 | 52.41 | 67.31 | 52.70 | 149.07 |
+| Same | Optimized | 1.26 (0.39) | 1 | 14.40 | 8.95 | 2.40 | reused | 21.25 |
+| New terms | 0.2.36 | 6.94 (5.78) | 2 | 66.80 | 50.04 | 69.93 | 54.53 | 151.25 |
+| New terms | Optimized | 1.32 (0.40) | 2 | 12.52 | 5.77 | 15.50 | 10.17 | 30.59 |
+
+After the read runs the harness turns writes back on and adds 100,000 pending vector
+cleanup records. Median staging time for 100 chunks fell from 4.20 to 1.31 ms, publication
+from 33.14 to 7.53 ms and replacement of 500 definitions with one alias each from 17.98
+to 7.78 ms. CI checks results, statement counts and query plans without latency thresholds.
 
 ### 14.3 Detection, at ingest
 

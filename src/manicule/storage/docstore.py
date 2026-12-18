@@ -16,6 +16,8 @@ the narrow surface it needs, and a tenancy check exists once.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -50,8 +52,11 @@ from manicule.storage import models
 from manicule.storage.acquisition import AcquisitionJournalMixin
 from manicule.storage.engine import admitted_writer
 from manicule.storage.fts import (
+    MAX_ROWID_CHUNKS,
+    MAX_ROWID_DOCUMENTS,
     SCOPE_PROBE_LIMIT,
     SCOPE_PROBE_SQL,
+    SCOPED_ROWIDS_SQL,
     SEARCH_SQL,
     SEARCH_SQL_DOCUMENT_FIRST,
     SEARCH_SQL_RANKED,
@@ -65,7 +70,7 @@ from manicule.storage.fts import (
 from manicule.storage.glossary import GlossaryMixin
 from manicule.storage.history import TrashMixin, VersionsMixin
 from manicule.storage.organization import CollectionsMixin, TagsMixin
-from manicule.storage.readers import ReadersMixin, access_for, readable, readable_sql
+from manicule.storage.readers import ReadersMixin, access_for, readable_sql
 from manicule.storage.reconciliation import ReconciliationJournalMixin
 from manicule.storage.relations import RelationsMixin
 from manicule.storage.rows import apply_document, chunk_values, to_chunk, to_document
@@ -73,12 +78,13 @@ from manicule.storage.scoped import (
     DEFAULT_WORKSPACE,
     CrossWorkspaceCollisionError,
     WorkspaceScoped,
+    after_lookup,
 )
 from manicule.storage.source_lifecycle import SourceLifecycleMixin
 from manicule.storage.types import UtcDateTime, next_observation, utcnow
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+    from collections.abc import AsyncIterator, Collection, Generator, Mapping, Sequence
     from datetime import datetime
 
     from sqlalchemy import CursorResult
@@ -175,6 +181,19 @@ filter inline, before ``LIMIT`` (``docs/retrieval.md`` §3.3). Only ``collection
 ``tag_ids`` remain, and those are resolved into ``document_ids`` before either store is
 reached.
 """
+
+
+@dataclass
+class _LexicalReuse:
+    """One request's raw lexical leg, before merging with either dense ranking."""
+
+    store: SqliteDocStore
+    match: str
+    key: tuple[Filter | None, int, int, object, int] | None = None
+    candidates: tuple[Candidate, ...] = ()
+
+
+_lexical_reuse: ContextVar[_LexicalReuse | None] = ContextVar("lexical_reuse", default=None)
 
 
 class SqliteDocStore(
@@ -523,20 +542,19 @@ class SqliteDocStore(
         for start in range(0, len(chunks), _VECTOR_TOMBSTONE_BATCH):
             page = chunks[start : start + _VECTOR_TOMBSTONE_BATCH]
             await session.execute(
-                sqlite_insert(models.VectorTombstone)
-                .values(
-                    [
-                        {
-                            "chunk_id": vector_id(publication_id, chunk.id),
-                            "workspace_id": self._workspace_id,
-                            "vector_namespace": namespace,
-                            "vector_table": vector_table,
-                            "deleted_at": deleted_at,
-                        }
-                        for chunk in page
-                    ]
-                )
-                .on_conflict_do_nothing(index_elements=[models.VectorTombstone.chunk_id])
+                sqlite_insert(models.VectorTombstone).on_conflict_do_nothing(
+                    index_elements=[models.VectorTombstone.chunk_id]
+                ),
+                [
+                    {
+                        "chunk_id": vector_id(publication_id, chunk.id),
+                        "workspace_id": self._workspace_id,
+                        "vector_namespace": namespace,
+                        "vector_table": vector_table,
+                        "deleted_at": deleted_at,
+                    }
+                    for chunk in page
+                ],
             )
 
     @admitted_writer
@@ -655,13 +673,8 @@ class SqliteDocStore(
         if chunks:
             for start in range(0, len(chunks), _VECTOR_TOMBSTONE_BATCH):
                 page = chunks[start : start + _VECTOR_TOMBSTONE_BATCH]
-                await session.execute(
-                    delete(models.VectorTombstone).where(
-                        models.VectorTombstone.workspace_id == self._workspace_id,
-                        models.VectorTombstone.chunk_id.in_(
-                            [vector_id(document.publication_id, chunk.id) for chunk in page]
-                        ),
-                    )
+                await self._clear_tombstones_in(
+                    session, [vector_id(document.publication_id, chunk.id) for chunk in page]
                 )
         if glossary_entries is not None:
             await self._replace_entries(session, document.id, glossary_entries)
@@ -938,6 +951,17 @@ class SqliteDocStore(
             if status is DocumentStatus.INDEXED:
                 row.indexed_at = utcnow()
 
+    async def matching_document_ids(self, scope: Filter, *, limit: int) -> list[str]:
+        """A bounded, unordered probe for the dense leg's pushdown decision.
+
+        The caller either takes the whole set or discards it on overflow. Ordering by
+        creation time here made SQLite walk the workspace even for a short list of ids.
+        """
+        self._require_honorable(scope, LISTABLE_FILTER_FIELDS, "list documents")
+        statement = select(models.Document.id).where(*self._live_document_conditions(scope))
+        async with self._sessions() as session:
+            return list(await session.scalars(statement.limit(limit)))
+
     async def list_documents(
         self,
         filter: Filter | None = None,  # noqa: A002 - mirrors the protocol
@@ -945,30 +969,18 @@ class SqliteDocStore(
         limit: int = 100,
         offset: int = 0,
     ) -> Sequence[Document]:
+        self._require_honorable(filter, LISTABLE_FILTER_FIELDS, "list documents")
+        # Hydration names the documents. Sorting that bounded set beats walking
+        # the workspace in creation order hoping to encounter the requested ids.
+        created = models.Document.created_at
+        order = after_lookup(created) if filter is not None and filter.document_ids else created
         statement = (
             select(models.Document)
-            .where(
-                models.Document.workspace_id == self._workspace_id,
-                models.Document.deleted_at.is_(None),
-            )
-            .order_by(models.Document.created_at.desc(), models.Document.id)
+            .where(*self._live_document_conditions(filter))
+            .order_by(order.desc(), models.Document.id)
             .limit(limit)
             .offset(offset)
         )
-        self._require_honorable(filter, LISTABLE_FILTER_FIELDS, "list documents")
-        if filter is not None:
-            if filter.sources:
-                statement = statement.where(models.Document.source.in_(filter.sources))
-            if filter.document_ids:
-                statement = statement.where(models.Document.id.in_(filter.document_ids))
-            if filter.media_types:
-                statement = statement.where(models.Document.media_type.in_(filter.media_types))
-            if filter.updated_after is not None:
-                statement = statement.where(models.Document.updated_at > filter.updated_after)
-            if filter.updated_before is not None:
-                statement = statement.where(models.Document.updated_at < filter.updated_before)
-            if filter.readers is not None:
-                statement = statement.where(readable(filter.readers))
         async with self._sessions() as session:
             rows = (await session.execute(statement)).scalars().all()
             # Every listed document carries the gates it was admitted under, so the surface
@@ -1466,12 +1478,17 @@ class SqliteDocStore(
         if not chunk_ids:
             return
         async with self._sessions.begin() as session:
-            await session.execute(
-                delete(models.VectorTombstone).where(
-                    models.VectorTombstone.workspace_id == self._workspace_id,
-                    models.VectorTombstone.chunk_id.in_(list(chunk_ids)),
-                )
+            await self._clear_tombstones_in(session, chunk_ids)
+
+    async def _clear_tombstones_in(self, session: AsyncSession, chunk_ids: Sequence[str]) -> None:
+        # A batch of 100 ids made SQLite walk the entire workspace's cleanup backlog
+        # via the oldest-first sweep index once per page of every publication.
+        await session.execute(
+            delete(models.VectorTombstone).where(
+                models.VectorTombstone.chunk_id.in_(chunk_ids),
+                after_lookup(models.VectorTombstone.workspace_id) == self._workspace_id,
             )
+        )
 
     async def soft_deleted_before(self, cutoff: datetime, *, limit: int = 1000) -> Sequence[str]:
         """Documents whose grace period has expired and whose content is still present.
@@ -1590,6 +1607,22 @@ class SqliteDocStore(
         async with self._sessions() as session:
             return (await session.execute(statement)).scalar_one()
 
+    async def count_document_chunks(self, document_ids: Sequence[str]) -> int:
+        """Sum the same counts as count_chunks(id) for a checked page of members."""
+        if not document_ids:
+            return 0
+        statement = (
+            select(func.count())
+            .select_from(models.Chunk)
+            .join(models.Document, models.Document.id == models.Chunk.document_id)
+            .where(
+                models.Chunk.document_id.in_(document_ids),
+                after_lookup(models.Document.workspace_id) == self._workspace_id,
+            )
+        )
+        async with self._sessions() as session:
+            return (await session.execute(statement)).scalar_one()
+
     async def live_chunk_count(self) -> int:
         """Chunks a search in this workspace could legitimately return.
 
@@ -1616,6 +1649,14 @@ class SqliteDocStore(
             return (await session.execute(statement)).scalar_one()
 
     # --- lexical search -------------------------------------------------------------------
+
+    @contextmanager
+    def reuse_lexical(self, original: str, expanded: str) -> Generator[None]:
+        """Allow reuse for just these passes, independently of the retrieval cache."""
+        match = escape_match_query(original)
+        reuse = _LexicalReuse(self, match) if match == escape_match_query(expanded) else None
+        with _lexical_reuse.set(reuse):
+            yield
 
     async def search_lexical(
         self,
@@ -1659,10 +1700,29 @@ class SqliteDocStore(
         # holds values rather than a live identity-map reference, so nothing here needs the
         # session to stay open. The scope probe runs in this session too, ahead of the
         # statement and never beside it, so a search still holds exactly one connection.
+        key = None
+        reuse = _lexical_reuse.get()
+        if reuse is not None and (reuse.store is not self or reuse.match != match):
+            reuse = None
         async with self._sessions() as session:
+            if reuse is not None:
+                # The engine counter sees local writes. data_version also catches a
+                # separate writer, but is only comparable on the same physical connection.
+                # Never hold a connection across hydration or the expanded dense pass.
+                conn = await session.connection()
+                token = conn.info.setdefault("manicule.lexical.connection", object())
+                version = int((await session.execute(sql("PRAGMA data_version"))).scalar_one())
+                key = (filter, k, self.generation, token, version)
+                if reuse.key == key:
+                    return list(reuse.candidates)
+            probe_rowids = terms > 1 and 0 < scoped <= MAX_ROWID_DOCUMENTS
             scoped_chunks = (
-                await self._scoped_chunk_count(session, predicates.document_ids)
-                if needs_scope_probe(terms, scoped)
+                await self._scoped_chunk_count(
+                    session,
+                    predicates.document_ids,
+                    limit=MAX_ROWID_CHUNKS + 1 if probe_rowids else SCOPE_PROBE_LIMIT,
+                )
+                if probe_rowids or needs_scope_probe(terms, scoped)
                 else None
             )
             share = (
@@ -1683,7 +1743,14 @@ class SqliteDocStore(
                 LexicalPlan.DOCUMENT_FIRST: SEARCH_SQL_DOCUMENT_FIRST,
             }
             statement = predicates.statement(
-                templates[plan], document_first=plan is LexicalPlan.DOCUMENT_FIRST
+                templates[plan],
+                document_first=plan is LexicalPlan.DOCUMENT_FIRST,
+                filter_rowids=(
+                    plan is LexicalPlan.DIRECT
+                    and probe_rowids
+                    and scoped_chunks is not None
+                    and scoped_chunks <= MAX_ROWID_CHUNKS
+                ),
             )
             rows = (await session.execute(statement, params)).all()
         chunk_ids = [str(row.chunk_id) for row in rows]
@@ -1702,6 +1769,9 @@ class SqliteDocStore(
                     scores={"bm25": -float(row.rank_score)},
                 )
             )
+        if reuse is not None and key is not None:
+            reuse.key = key
+            reuse.candidates = tuple(candidates)
         return candidates
 
     async def _workspace_share(self, session: AsyncSession) -> float | None:
@@ -1730,7 +1800,9 @@ class SqliteDocStore(
         self._share_cache = (now, share)
         return share
 
-    async def _scoped_chunk_count(self, session: AsyncSession, document_ids: Sequence[str]) -> int:
+    async def _scoped_chunk_count(
+        self, session: AsyncSession, document_ids: Sequence[str], *, limit: int
+    ) -> int:
         """How many chunks the live documents among ``document_ids`` hold here, up to a bound.
 
         A hint for choosing the statement and never a restriction on it: the search that
@@ -1741,7 +1813,7 @@ class SqliteDocStore(
         statement = sql(SCOPE_PROBE_SQL.format(ids=", ".join(":" + name for name in names)))
         params: dict[str, Any] = {
             "workspace_id": self._workspace_id,
-            "probe_limit": SCOPE_PROBE_LIMIT,
+            "probe_limit": limit,
             **dict(zip(names, document_ids, strict=True)),
         }
         return int((await session.execute(statement, params)).scalar_one())
@@ -1939,25 +2011,11 @@ class SqliteDocStore(
 
 
 _FILTERS_NOT_TO_SEEK_ON = frozenset({"d.source", "d.id"})
-"""Columns written ``+column`` in a lexical statement, which forbids SQLite to seek on the test.
+"""Unary plus keeps the MATCH-driven statements from seeking the entire source or
+probing once per listed id for every matching chunk. Test membership on the chunk
+side of the equality so that out-of-scope matches need no document lookup."""
 
-The join already finds each match's document by its primary key (``d.id = c.document_id``).
-Beside it, ``d.id IN (...)`` offers the planner a second way in: one seek per listed id, for
-every matching chunk, with the join's equality left to check afterwards. ``d.source IN (...)``
-offers ``(workspace_id, source)``, which finds every document of the source and compares each
-one's id. Neither is a selective lookup from where the loop stands, and nothing tells the planner
-so (the schema has never been analyzed). Unary plus on a column leaves the comparison as it was
-and removes it from the planner's choices, which is the whole effect: the same rows, and at
-100,000 synthetic chunks a source holding half of them went from over 20 seconds to 40
-milliseconds. ``tests/test_storage_fts.py`` counts the steps rather than timing them.
-
-Text columns on both sides, so dropping the column's affinity changes no comparison; the
-tests include sources that are spelled like numbers."""
-_ANCHORED_DOCUMENTS = "AND +d.id IN ("
-_DRIVING_DOCUMENTS = "AND d.id IN ("
-"""The spelling of the document-id test for the join-driven statements, and the one the
-document-first statement takes instead: it is the only one that wants the list as its outer
-loop."""
+_LISTED = "AND +c.document_id IN ("
 
 
 SHARE_TTL_SECONDS: Final = 60.0
@@ -1982,7 +2040,9 @@ class LexicalPredicates:
     Not a document list, which has a plan of its own, and not a reader set, which removes rows
     but was measured to leave the ranked statement the faster one (``choose_lexical_plan``)."""
 
-    def text(self, template: str, *, document_first: bool = False) -> str:
+    def text(
+        self, template: str, *, document_first: bool = False, filter_rowids: bool = False
+    ) -> str:
         """``template`` with this restriction spliced in.
 
         ``document_first`` is for the one statement that drives from ``documents``
@@ -1991,14 +2051,25 @@ class LexicalPredicates:
         """
         clauses = self.clauses
         if document_first:
+            clauses = tuple(clause.replace(_LISTED, "AND d.id IN (") for clause in clauses)
+        elif filter_rowids:
+            # Use the covering (document_id, position) index. Unary plus keeps MATCH
+            # driving the loop instead of probing posting lists once per eligible seq.
+            ids = ", ".join(":" + key for key in _bind_names("d_id", len(self.document_ids)))
+            rowids = SCOPED_ROWIDS_SQL.format(ids=ids)
             clauses = tuple(
-                clause.replace(_ANCHORED_DOCUMENTS, _DRIVING_DOCUMENTS, 1) for clause in clauses
+                f"AND +chunks_fts.rowid IN ({rowids})" if clause.startswith(_LISTED) else clause
+                for clause in clauses
             )
         return template.format(extra="\n  ".join(clauses))
 
-    def statement(self, template: str, *, document_first: bool = False) -> TextClause:
+    def statement(
+        self, template: str, *, document_first: bool = False, filter_rowids: bool = False
+    ) -> TextClause:
         """:meth:`text`, ready to execute."""
-        statement = sql(self.text(template, document_first=document_first))
+        statement = sql(
+            self.text(template, document_first=document_first, filter_rowids=filter_rowids)
+        )
         if self.timestamps:
             # Textual SQL binds nothing by type on its own, so a datetime would reach the
             # driver as whatever sqlite3 makes of it rather than in the one encoding
@@ -2031,14 +2102,16 @@ def lexical_predicates(workspace_id: str, filter: Filter | None) -> LexicalPredi
         ):
             if not values:
                 continue
+            names = _bind_names(column.replace(".", "_"), len(values))
+            params.update(dict(zip(names, values, strict=True)))
             if column == "d.id":
                 documents = values
             else:
                 narrowed = True
-            names = _bind_names(column.replace(".", "_"), len(values))
-            written = f"+{column}" if column in _FILTERS_NOT_TO_SEEK_ON else column
+            written = column
+            if column in _FILTERS_NOT_TO_SEEK_ON:
+                written = "+c.document_id" if column == "d.id" else "+d.source"
             clauses.append(f"AND {written} IN ({', '.join(':' + n for n in names)})")
-            params.update(dict(zip(names, values, strict=True)))
         for name, comparison, moment in (
             ("updated_after", ">", filter.updated_after),
             ("updated_before", "<", filter.updated_before),

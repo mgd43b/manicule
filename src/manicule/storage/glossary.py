@@ -21,9 +21,9 @@ filtering afterwards. Three restrictions apply and each excludes something diffe
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, insert, select
 
 from manicule.core.content import DocumentStatus
 from manicule.core.glossary import DefinitionForm, GlossaryEntry
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from manicule.core.content import Document
 
 VOCABULARY_FILTER_FIELDS = frozenset(
     {
@@ -93,27 +92,6 @@ def vocabulary_filter(source: Filter) -> Filter:
         updated_before=source.updated_before,
         readers=source.readers,
     )
-
-
-@runtime_checkable
-class ListsDocuments(Protocol):
-    """The one method this mixin borrows from the class it is combined with.
-
-    Written down rather than reached for, because the borrowing is deliberate: sources, media
-    types and update windows are already expressed as a predicate in exactly one place, and a
-    second copy inside the glossary lookup would be a second chance to get a restriction subtly
-    different — which is how a filter starts admitting rows it was written to exclude. Stating
-    the dependency as a protocol makes it checkable; an attribute lookup that happens to work
-    would not be.
-    """
-
-    async def list_documents(
-        self,
-        filter: Filter | None = None,  # noqa: A002 - mirrors the protocol it borrows from
-        *,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> Sequence[Document]: ...
 
 
 class GlossaryMixin(WorkspaceScoped):
@@ -184,26 +162,33 @@ class GlossaryMixin(WorkspaceScoped):
     ) -> None:
         """Replace entries inside a transaction owned by this mixin or an atomic publisher."""
         await self._clear_entries(session, document_id)
-        aliases: list[tuple[str, str]] = []
+        if not entries:
+            return
+        # All primary keys are derived. Send the two batches in foreign-key order
+        # without allocating and tracking an ORM object per entry and alias.
+        rows: list[dict[str, object]] = []
+        aliases: list[dict[str, str]] = []
         for entry in entries:
             entry_id = glossary_entry_id(entry.chunk_id, entry.acronym, entry.expansion)
-            session.add(
-                models.GlossaryEntry(
-                    id=entry_id,
-                    document_id=document_id,
-                    chunk_id=entry.chunk_id,
-                    acronym=entry.acronym,
-                    display=entry.display,
-                    expansion=entry.expansion,
-                    location=entry.location,
-                    form=entry.form.value,
-                    confidence=entry.confidence,
-                )
+            rows.append(
+                {
+                    "id": entry_id,
+                    "document_id": document_id,
+                    "chunk_id": entry.chunk_id,
+                    "acronym": entry.acronym,
+                    "display": entry.display,
+                    "expansion": entry.expansion,
+                    "location": entry.location,
+                    "form": entry.form.value,
+                    "confidence": entry.confidence,
+                }
             )
-            aliases += [(entry_id, alias) for alias in dict.fromkeys(entry.aliases)]
-        await session.flush()
-        for entry_id, alias in aliases:
-            session.add(models.GlossaryAlias(entry_id=entry_id, key=alias))
+            aliases.extend(
+                {"entry_id": entry_id, "key": alias} for alias in dict.fromkeys(entry.aliases)
+            )
+        await session.execute(insert(models.GlossaryEntry), rows)
+        if aliases:
+            await session.execute(insert(models.GlossaryAlias), aliases)
 
     async def glossary_lineage(self, document_id: str) -> str | None:
         """Which detector last decided this document's entries, or ``None`` if none has.
@@ -274,82 +259,28 @@ class GlossaryMixin(WorkspaceScoped):
             # collection consult the whole workspace's glossary.
             return []
 
-        async with self._sessions() as session:
-            rows = (
-                (
-                    await session.execute(
-                        select(models.GlossaryEntry)
-                        .join(
-                            models.Document,
-                            models.Document.id == models.GlossaryEntry.document_id,
-                        )
-                        .outerjoin(
-                            models.GlossaryAlias,
-                            models.GlossaryAlias.entry_id == models.GlossaryEntry.id,
-                        )
-                        .where(
-                            models.Document.workspace_id == self._workspace_id,
-                            models.Document.deleted_at.is_(None),
-                            models.Document.status == DocumentStatus.INDEXED,
-                            or_(
-                                models.GlossaryEntry.acronym.in_(wanted),
-                                models.GlossaryAlias.key.in_(wanted),
-                            ),
-                        )
-                        .order_by(
-                            models.GlossaryEntry.acronym,
-                            models.GlossaryEntry.confidence.desc(),
-                            models.GlossaryEntry.id,
-                        )
-                        .distinct()
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if not rows:
-                return []
-            admitted = await self._admitted_documents(resolved, {row.document_id for row in rows})
-            kept = [row for row in rows if row.document_id in admitted]
-            return await self._with_aliases(session, kept)
-
-    async def _admitted_documents(
-        self,
-        resolved: Filter,
-        document_ids: set[str],
-    ) -> set[str]:
-        """Which of ``document_ids`` the query's own filter still admits.
-
-        Asked of :meth:`list_documents` rather than reimplemented as a second ``WHERE`` clause.
-        The predicate for sources, media types and update windows already exists in exactly one
-        place, and a copy of it here would be a second chance to get a restriction subtly
-        different — which is how a filter starts admitting rows it was written to exclude.
-
-        ``kinds`` and ``langs`` are dropped, with the reasoning on
-        :data:`VOCABULARY_FILTER_FIELDS`: they restrict chunks, and this returns vocabulary.
-        """
-        wanted = document_ids
-        if resolved.document_ids:
-            wanted &= set(resolved.document_ids)
-        if not wanted:
-            return set()
-        scoped = Filter(
-            workspace_ids=resolved.workspace_ids,
-            document_ids=frozenset(wanted),
-            sources=resolved.sources,
-            media_types=resolved.media_types,
-            updated_after=resolved.updated_after,
-            updated_before=resolved.updated_before,
-            # A definition stated in a document the caller cannot read must not expand their
-            # query: the expansion is text from that document, and so is the term it fired on.
-            readers=resolved.readers,
+        # An OR across the alias join made SQLite visit every indexed document.
+        # IN deduplicates entries found through multiple keys before loading their text.
+        entry = models.GlossaryEntry
+        alias = models.GlossaryAlias
+        matching = (
+            select(entry.id)
+            .where(entry.acronym.in_(wanted))
+            .union_all(select(alias.entry_id).where(alias.key.in_(wanted)))
         )
-        # Cast rather than inherit: the method belongs to the class this mixin is combined
-        # with, and declaring it on the mixin would make every real definition an override
-        # of a stub that does nothing.
-        lister = cast("ListsDocuments", self)
-        found = await lister.list_documents(scoped, limit=len(wanted))
-        return {document.id for document in found}
+        visible = select(models.Document.id).where(
+            models.Document.id == entry.document_id,
+            models.Document.status == DocumentStatus.INDEXED,
+            *self._live_document_conditions(resolved),
+        )
+        statement = (
+            select(entry)
+            .where(entry.id.in_(matching), visible.exists())
+            .order_by(entry.acronym, entry.confidence.desc(), entry.id)
+        )
+        async with self._sessions() as session:
+            rows = (await session.scalars(statement)).all()
+            return await self._with_aliases(session, rows)
 
     async def _with_aliases(
         self, session: AsyncSession, rows: Sequence[models.GlossaryEntry]
@@ -385,6 +316,5 @@ class GlossaryMixin(WorkspaceScoped):
 __all__ = [
     "VOCABULARY_FILTER_FIELDS",
     "GlossaryMixin",
-    "ListsDocuments",
     "vocabulary_filter",
 ]

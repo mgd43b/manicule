@@ -229,6 +229,13 @@ class OpenedWorkspace:
 
 
 @runtime_checkable
+class CountsDocumentChunks(Protocol):
+    """Count chunks for a whole page of checked collection members in one call."""
+
+    async def count_document_chunks(self, document_ids: Sequence[str]) -> int: ...
+
+
+@runtime_checkable
 class CountsVectorReuse(Protocol):
     """A backend that keeps the operator's count of vectors borrowed from other workspaces.
 
@@ -1245,6 +1252,7 @@ __all__ = [
     "Answering",
     "Backend",
     "Conversing",
+    "CountsDocumentChunks",
     "DocumentSurface",
     "Ingesting",
     "Keys",

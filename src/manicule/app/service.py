@@ -69,6 +69,7 @@ from manicule.app.people import (
     serving_problems,
 )
 from manicule.app.ports import (
+    CountsDocumentChunks,
     CountsVectorReuse,
     ReaderStore,
     RetrievingAcross,
@@ -8962,8 +8963,11 @@ class ApplicationService:
             if not page:
                 break
             documents += len(page)
-            for document in page:
-                counted += await chunks.count_chunks(document.id)
+            if isinstance(chunks, CountsDocumentChunks):
+                counted += await chunks.count_document_chunks([document.id for document in page])
+            else:
+                for document in page:
+                    counted += await chunks.count_chunks(document.id)
             if len(page) < _COUNT_PAGE:
                 break
             offset += len(page)

@@ -305,6 +305,8 @@ class RetrievalTrace(BaseModel):
     )
     total_ms: float = Field(default=0.0, ge=0.0)
     stages: tuple[StageSpan, ...] = ()
+    expanded_stages: tuple[StageSpan, ...] = ()
+    """Separately timed glossary pass. Keep first-pass stage names unique for consumers."""
     assembly: AssemblyReport | None = None
     glossary: GlossaryReport | None = None
     """``None`` when the retriever has no glossary wired at all, which is a different statement
