@@ -307,8 +307,8 @@ class SourceCodeConfig(BaseModel):
     listed, rather than becoming a document that mysteriously never parses."""
 
     grammar_cache_dir: Path | None = None
-    """Where grammars live. ``None`` uses the per-user cache. A container image sets this so
-    the grammars pre-seeded at build time are the ones the running process finds."""
+    """Cache for native grammar downloads. For an offline bundle, leave this unset and
+    use the per-user default or set ``TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`` to a private root."""
 
     grammar_manifest_url: str | None = None
     """Where the grammar manifest is fetched from. ``None`` uses the public one; a site with

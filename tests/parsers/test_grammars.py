@@ -316,6 +316,7 @@ def test_a_dropped_transfer_is_retried_with_backoff_and_the_seed_succeeds(
     library = cached_library("python")
 
     cache = tmp_path / "grammars"
+    monkeypatch.setenv(grammars.CACHE_DIR_ENV, str(cache))
     cache.mkdir()
     grammars.configure_pack(["python"], cache_dir=cache, manifest_url=UNREACHABLE_MANIFEST)
     slept: list[float] = []
@@ -400,6 +401,7 @@ def test_a_download_that_works_first_time_neither_retries_nor_waits(
     library = cached_library("python")
 
     cache = tmp_path / "grammars"
+    monkeypatch.setenv(grammars.CACHE_DIR_ENV, str(cache))
     cache.mkdir()
     grammars.configure_pack(["python"], cache_dir=cache, manifest_url=UNREACHABLE_MANIFEST)
     slept: list[float] = []

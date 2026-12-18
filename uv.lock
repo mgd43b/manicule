@@ -1642,7 +1642,7 @@ requires-dist = [
     { name = "tokenizers", marker = "extra == 'embeddings'", specifier = ">=0.20" },
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "tree-sitter", marker = "extra == 'parsers'", specifier = ">=0.23" },
-    { name = "tree-sitter-language-pack", marker = "extra == 'parsers'", specifier = ">=2.1.1,<3" },
+    { name = "tree-sitter-language-pack", marker = "extra == 'parsers'", specifier = ">=2.2.0,<3" },
     { name = "typer", marker = "extra == 'serve'", specifier = ">=0.15,<0.29" },
     { name = "uvicorn", marker = "extra == 'serve'", specifier = ">=0.32" },
     { name = "watchfiles", marker = "extra == 'ingest'", specifier = ">=0.24" },

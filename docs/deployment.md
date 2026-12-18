@@ -651,6 +651,9 @@ air-gapped host has to be given the same two things, and neither of them ships i
 
 **Grammars** are [`parsing.md`](parsing.md) §8.1.1's offline bundle, built with
 `tools/build_grammar_bundle.py` on a machine that has network access and the same platform.
+Leave `grammar_cache_dir` unset for offline installs. To move the default cache, set
+`TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` to a private root before starting manicule.
+For direct use of a trusted read-only bundle, set it to the bundle's `libs/` directory.
 
 **BPE vocabularies** are the same story arriving through `tiktoken`, and the failure it caused
 is worth knowing because it does not look like a missing artifact: the host **indexes
