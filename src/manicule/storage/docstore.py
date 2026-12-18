@@ -56,6 +56,7 @@ from manicule.storage.fts import (
     MAX_ROWID_DOCUMENTS,
     SCOPE_PROBE_LIMIT,
     SCOPE_PROBE_SQL,
+    SCOPED_ROWIDS_SQL,
     SEARCH_SQL,
     SEARCH_SQL_DOCUMENT_FIRST,
     SEARCH_SQL_RANKED,
@@ -2054,9 +2055,10 @@ class LexicalPredicates:
         elif filter_rowids:
             # Use the covering (document_id, position) index. Unary plus keeps MATCH
             # driving the loop instead of probing posting lists once per eligible seq.
-            prefix = "AND +chunks_fts.rowid IN (SELECT seq FROM chunks WHERE document_id IN ("
+            ids = ", ".join(":" + key for key in _bind_names("d_id", len(self.document_ids)))
+            rowids = SCOPED_ROWIDS_SQL.format(ids=ids)
             clauses = tuple(
-                clause.replace(_LISTED, prefix) + ")" if clause.startswith(_LISTED) else clause
+                f"AND +chunks_fts.rowid IN ({rowids})" if clause.startswith(_LISTED) else clause
                 for clause in clauses
             )
         return template.format(extra="\n  ".join(clauses))

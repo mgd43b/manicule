@@ -433,17 +433,18 @@ Avoid building a corpus-sized set for a long list or a few very large documents.
 SCOPE_PROBE_LIMIT = MAX_SCOPED_CHUNKS + 1
 """How many chunk positions the probe fetches: one more than the budget, so "over" is visible."""
 
-SCOPE_PROBE_SQL = """
-SELECT count(*) FROM (
+SCOPED_ROWIDS_SQL = """
     SELECT c.seq
     FROM chunks c
     JOIN documents d ON d.id = c.document_id
     WHERE d.workspace_id = :workspace_id
       AND d.deleted_at IS NULL
       AND d.id IN ({ids})
-    LIMIT :probe_limit
-)
 """
+"""Both the size probe and the rowid filter must skip foreign and deleted documents."""
+
+# Only the constant subquery is spliced here. The ids and limit are bound parameters.
+SCOPE_PROBE_SQL = f"SELECT count(*) FROM ({SCOPED_ROWIDS_SQL} LIMIT :probe_limit)"  # noqa: S608
 """How many chunks an explicit list holds here, up to one past the applicable budget.
 
 A hint for choosing a statement and nothing else. It reads no text and does not touch the
@@ -582,6 +583,7 @@ __all__ = [
     "MAX_SCOPED_DOCUMENTS",
     "MIN_RANKED_SHARE",
     "REBUILD_FTS",
+    "SCOPED_ROWIDS_SQL",
     "SCOPE_PROBE_LIMIT",
     "SCOPE_PROBE_SQL",
     "SEARCH_SQL",

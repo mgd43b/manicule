@@ -12,7 +12,7 @@ from manicule.retrieval.expansion import GLOSSARY_SCORE_KEY
 from manicule.storage import models
 from manicule.storage.docstore import SqliteDocStore, lexical_predicates
 from manicule.storage.engine import create_engine
-from manicule.storage.fts import SEARCH_SQL, escape_match_query
+from manicule.storage.fts import SCOPED_ROWIDS_SQL, SEARCH_SQL, escape_match_query
 from manicule.storage.organization import resolve_filter
 from tests.benchmarks.scoped_expansion import CHANGED, SAME, Statements, request, seed
 from tests.evaluation.fakes import BagOfWordsEmbedder
@@ -38,6 +38,22 @@ async def _original_ids(store: SqliteDocStore, collection: str) -> set[str]:
         return set(await session.scalars(stmt))
 
 
+async def _original_ranking(
+    store: SqliteDocStore, words: str, k: int, scope: Filter
+) -> list[Candidate]:
+    """The released direct statement tests membership on the joined document."""
+    predicates = lexical_predicates(store.workspace_id, scope)
+    statement = predicates.text(SEARCH_SQL).replace("+c.document_id IN", "+d.id IN")
+    params = dict(predicates.params, match=escape_match_query(words), limit=k)
+    async with store.sessions() as session:
+        rows = (await session.execute(text(statement), params)).all()
+    loaded = await store.get_chunks([row.chunk_id for row in rows])
+    return [
+        Candidate(chunk=chunk, score=-row.rank_score, scores={"bm25": -row.rank_score})
+        for chunk, row in zip(loaded, rows, strict=True)
+    ]
+
+
 @pytest.mark.parametrize(("query_text", "expected"), [(SAME, 1), (CHANGED, 2)])
 async def test_two_pass_equivalence(
     store: SqliteDocStore, monkeypatch: pytest.MonkeyPatch, query_text: str, expected: int
@@ -56,17 +72,12 @@ async def test_two_pass_equivalence(
     retriever = await system.retriever_over(store, BagOfWordsEmbedder(), vectors)
     sql = Statements(store.engine)
 
+    rankings: list[list[Candidate]] = []
+
     async def original(words: str, k: int, scope: Filter) -> list[Candidate]:
-        predicates = lexical_predicates(store.workspace_id, scope)
-        statement = predicates.text(SEARCH_SQL).replace("+c.document_id IN", "+d.id IN")
-        params = dict(predicates.params, match=escape_match_query(words), limit=k)
-        async with store.sessions() as session:
-            rows = (await session.execute(text(statement), params)).all()
-        loaded = await store.get_chunks([row.chunk_id for row in rows])
-        return [
-            Candidate(chunk=chunk, score=-row.rank_score, scores={"bm25": -row.rank_score})
-            for chunk, row in zip(loaded, rows, strict=True)
-        ]
+        ranked = await _original_ranking(store, words, k, scope)
+        rankings.append(ranked)
+        return ranked
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "search_lexical", original)
@@ -76,7 +87,17 @@ async def test_two_pass_equivalence(
         baseline = await retriever.retrieve(query.model_copy(update={"filter": old_scope}))
     assert len(sql.ranks) == 2
     sql.ranks.clear()
-    result = await retriever.retrieve(query)
+    search = store.search_lexical
+
+    async def compare(words: str, k: int, scope: Filter) -> list[Candidate]:
+        found = await search(words, k, scope)
+        assert found == rankings.pop(0)
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "search_lexical", compare)
+        result = await retriever.retrieve(query)
+    assert not rankings
     assert len(sql.ranks) == expected
     assert result.candidates == baseline.candidates
     assert result.context.passages == baseline.context.passages
@@ -103,6 +124,19 @@ async def test_two_pass_equivalence(
     again = await retriever.retrieve(query)
     assert len(sql.ranks) == 2 * expected
     assert added[0].id in {candidate.chunk_id for candidate in again.candidates}
+
+
+async def test_rowid_filter_only_builds_the_probed_scope(store: SqliteDocStore) -> None:
+    _, chunks = await seed(store)
+    selected = ("extra", "deleted", "foreign")
+    ids = {name: chunks[name].document_id for name in selected}
+    sql = SCOPED_ROWIDS_SQL.format(ids=", ".join(":" + name for name in selected))
+    async with store.sessions() as session:
+        seqs = await session.scalars(text(sql), {"workspace_id": store.workspace_id, **ids})
+        expected = await session.scalar(
+            select(models.Chunk.seq).where(models.Chunk.id == chunks["extra"].id)
+        )
+        assert list(seqs) == [expected]
 
 
 async def test_empty_and_intersected_collections(store: SqliteDocStore) -> None:

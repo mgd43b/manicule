@@ -2225,15 +2225,15 @@ lookup, merge, promotion and assembly. The medians are independent.
 
 | MATCH after expansion | Version | Membership (SQL) | Rankings | Pass 1 | FTS 1 | Pass 2 | FTS 2 | Total |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Same | 0.2.36 | 6.83 (5.80) | 2 | 68.52 | 53.54 | 68.41 | 53.27 | 152.22 |
-| Same | Optimized | 1.41 (0.40) | 1 | 14.58 | 8.90 | 2.51 | reused | 21.91 |
-| New terms | 0.2.36 | 6.86 (5.74) | 2 | 67.47 | 50.52 | 69.83 | 54.84 | 151.91 |
-| New terms | Optimized | 1.38 (0.39) | 2 | 12.48 | 5.64 | 15.70 | 10.26 | 31.36 |
+| Same | 0.2.36 | 6.65 (5.71) | 2 | 66.82 | 52.41 | 67.31 | 52.70 | 149.07 |
+| Same | Optimized | 1.26 (0.39) | 1 | 14.40 | 8.95 | 2.40 | reused | 21.25 |
+| New terms | 0.2.36 | 6.94 (5.78) | 2 | 66.80 | 50.04 | 69.93 | 54.53 | 151.25 |
+| New terms | Optimized | 1.32 (0.40) | 2 | 12.52 | 5.77 | 15.50 | 10.17 | 30.59 |
 
 After the read runs the harness turns writes back on and adds 100,000 pending vector
-cleanup records. Median staging time for 100 chunks fell from 4.31 to 1.48 ms, publication
-from 34.08 to 8.20 ms and replacement of 500 definitions with one alias each from 18.88
-to 8.20 ms. CI checks results, statement counts and query plans without latency thresholds.
+cleanup records. Median staging time for 100 chunks fell from 4.20 to 1.31 ms, publication
+from 33.14 to 7.53 ms and replacement of 500 definitions with one alias each from 17.98
+to 7.78 ms. CI checks results, statement counts and query plans without latency thresholds.
 
 ### 14.3 Detection, at ingest
 
