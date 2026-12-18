@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.37](https://github.com/mgd43b/manicule/compare/v0.2.36...v0.2.37) (2026-12-18)
+
+
+### Bug Fixes
+
+* speed up scoped search, glossary expansion and SQLite writes ([#612](https://github.com/mgd43b/manicule/issues/612)) ([84c1b6b](https://github.com/mgd43b/manicule/commit/84c1b6bcd9fe37650bcb454f6df337fef461663f))
+
 ## [0.2.36](https://github.com/mgd43b/manicule/compare/v0.2.35...v0.2.36) (2026-12-18)
 
 
