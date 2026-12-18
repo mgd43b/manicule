@@ -61,7 +61,7 @@ QDRANT_PIN = re.compile(r"^qdrant/qdrant:(v\d+\.\d+\.\d+)$")
 
 Anchored, and to all three components. A tag is what reproducibility rests on here: `latest`
 floats by definition, and a `vMAJOR.MINOR` tag floats to the newest patch on its own — the
-Dockerfile's own note about `python:3.14-slim-bookworm` says so. Either would leave the suite
+Dockerfile's own note about `python:3.14-slim-trixie` says so. Either would leave the suite
 certifying the vector store against whatever was published that morning.
 """
 

@@ -16,7 +16,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import metadata
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ from manicule.config.settings import Settings
 from manicule.core.errors import ConfigError, ParseError
 from manicule.parsers import grammars
 from manicule.parsers.versions import parse_fingerprint
+from tests.grammar_support import cached_library
 
 UNREACHABLE_MANIFEST = "http://127.0.0.1:9/manicule-tests-must-not-download.json"
 """Discard port on the loopback interface. A fetch attempted through this refuses at once
@@ -44,7 +47,7 @@ PERMISSIVE_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Cla
 def restore_pack_configuration() -> Iterator[None]:
     """Put the pack back on its default cache and manifest after every test.
 
-    The pack keeps one registry per process, so a test that points it at a temporary
+    Manicule shares the grammar configuration, so a test that points it at a temporary
     directory would otherwise decide what every later test can see.
     """
     yield
@@ -224,32 +227,38 @@ def test_an_unreachable_manifest_is_reported_with_the_url_it_tried(empty_cache: 
     assert grammars.MANIFEST_URL_ENV in str(raised.value)
 
 
+def test_worker_observes_reconfiguration_without_sharing_native_handles(tmp_path: Path) -> None:
+    """A worker must discard its warm parser when another thread changes the cache."""
+    if not grammars.is_available("python"):
+        pytest.skip("requires a seeded Python grammar")
+
+    def parse() -> str:
+        return grammars.load_parser("python").parse(b"x = 1").root_node.type
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        assert worker.submit(parse).result() == "module"
+        grammars.configure_pack(["python"], cache_dir=tmp_path, manifest_url=UNREACHABLE_MANIFEST)
+        failure = worker.submit(parse)
+
+    # An exception keeps its worker frames alive. Reading it after shutdown must not
+    # transfer ownership of the native Pack to the thread handling the error.
+    with pytest.raises(grammars.GrammarUnavailableError):
+        failure.result()
+    del failure
+
+
 def test_a_prefetch_that_wrote_nothing_is_a_failure_however_it_reported_itself(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The pre-seed that succeeds and leaves the cache empty.
-
-    The grammar pack keeps a process-global registry, and its own ``prefetch`` returns
-    without error for a language already in that registry **even when the configured cache
-    directory does not contain it**. A container build that parses one Python file and then
-    pre-seeds into the image directory is therefore told it succeeded, and ships an image
-    with no grammars in it — which surfaces on an air-gapped host as a refusal to parse code
-    that worked on the machine that built the image.
-
-    The load happens first and against the real cache, because that is the order the hazard
-    occurs in and the reason it is not caught by the fixtures elsewhere in this file. Nothing
-    here reaches the network: the manifest is pointed at the discard port, and the failure
-    being guarded against is a *silent success* rather than a download.
-    """
-    if not grammars.is_available("python"):
-        pytest.skip("no python grammar cached, so the pack cannot be warmed without a fetch")
-    grammars.load_parser("python")
-
+    """A successful call that leaves the image cache empty must fail the pre-seed."""
     empty = tmp_path / "grammars"
-    empty.mkdir()
-    grammars.configure_pack(
-        grammars.DECLARED_LANGUAGES, cache_dir=empty, manifest_url=UNREACHABLE_MANIFEST
-    )
+    grammars.configure_pack(["python"], cache_dir=empty, manifest_url=UNREACHABLE_MANIFEST)
+
+    def no_download(_languages: list[str]) -> None:
+        pass
+
+    monkeypatch.setattr(_installed_pack(), "prefetch", staticmethod(no_download))
 
     with pytest.raises(grammars.GrammarFetchError) as raised:
         grammars.prefetch(["python"])
@@ -270,10 +279,10 @@ def test_a_prefetch_that_wrote_nothing_is_a_failure_however_it_reported_itself(
 
 
 def _installed_pack() -> Any:
-    """The pack module ``_fetch`` reaches for, so a test can stand in for its download."""
+    """The native pack class ``_fetch`` reaches for, so a test can stand in for its download."""
     import tree_sitter_language_pack as pack  # noqa: PLC0415 - a parsing extra, not core
 
-    return pack
+    return pack.Pack
 
 
 DROPPED_TRANSFER = (
@@ -304,7 +313,7 @@ def test_a_dropped_transfer_is_retried_with_backoff_and_the_seed_succeeds(
     """
     if not grammars.is_available("python"):
         pytest.skip("no python grammar cached to copy, so a successful attempt cannot be staged")
-    library = next(iter(grammars.cache_directory().glob("*python*")))
+    library = cached_library("python")
 
     cache = tmp_path / "grammars"
     cache.mkdir()
@@ -323,8 +332,9 @@ def test_a_dropped_transfer_is_retried_with_backoff_and_the_seed_succeeds(
         destination = grammars.cache_directory()
         destination.mkdir(parents=True, exist_ok=True)
         shutil.copy2(library, destination / library.name)
+        shutil.copy2(f"{library}.sha256", destination)
 
-    monkeypatch.setattr(_installed_pack(), "prefetch", flaky)
+    monkeypatch.setattr(_installed_pack(), "prefetch", staticmethod(flaky))
 
     assert grammars.prefetch(["python"]) == ("python",)
     assert attempts == [["python"], ["python"], ["python"]]
@@ -359,7 +369,7 @@ def test_a_host_that_never_answers_still_fails_and_keeps_the_whole_message(
         attempts.append(list(languages))
         raise RuntimeError(DROPPED_TRANSFER)
 
-    monkeypatch.setattr(_installed_pack(), "prefetch", never_answers)
+    monkeypatch.setattr(_installed_pack(), "prefetch", staticmethod(never_answers))
 
     with pytest.raises(grammars.GrammarFetchError) as raised:
         grammars.prefetch(["python"])
@@ -387,7 +397,7 @@ def test_a_download_that_works_first_time_neither_retries_nor_waits(
     """
     if not grammars.is_available("python"):
         pytest.skip("no python grammar cached to copy, so a successful attempt cannot be staged")
-    library = next(iter(grammars.cache_directory().glob("*python*")))
+    library = cached_library("python")
 
     cache = tmp_path / "grammars"
     cache.mkdir()
@@ -403,8 +413,9 @@ def test_a_download_that_works_first_time_neither_retries_nor_waits(
         destination = grammars.cache_directory()
         destination.mkdir(parents=True, exist_ok=True)
         shutil.copy2(library, destination / library.name)
+        shutil.copy2(f"{library}.sha256", destination)
 
-    monkeypatch.setattr(_installed_pack(), "prefetch", works)
+    monkeypatch.setattr(_installed_pack(), "prefetch", staticmethod(works))
 
     assert grammars.prefetch(["python"]) == ("python",)
     assert len(attempts) == 1
@@ -702,10 +713,43 @@ def test_the_grammar_pack_is_still_distributed_under_a_permissive_license() -> N
 # --- the pack's cache layout ------------------------------------------------------------------
 
 
+def test_layout_probe_accepts_a_canonicalized_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pack may spell a symlinked temporary directory by its real path."""
+    expected = grammars.library_layout()
+    alias = tmp_path / "alias"
+    root = tmp_path / "real"
+    root.mkdir()
+    alias.symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(alias))
+    monkeypatch.setattr(grammars, "_pack_layout", None)
+    original = _installed_pack().cache_dir
+
+    def canonical(handle: object) -> str:
+        return str(Path(original(handle)).resolve())
+
+    monkeypatch.setattr(_installed_pack(), "cache_dir", canonical)
+    assert grammars.library_layout() == expected
+
+
+def test_layout_probe_tolerates_libraries_outside_the_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An external directory has no relative layout to append or strip."""
+    monkeypatch.setattr(grammars, "_pack_layout", None)
+
+    def external(_handle: object) -> str:
+        return str(tmp_path)
+
+    monkeypatch.setattr(_installed_pack(), "cache_dir", external)
+    assert grammars.library_layout() == ()
+
+
 def test_configuring_the_pack_with_its_own_reported_directory_does_not_move_it() -> None:
     """The round trip that broke on pack 1.15.
 
-    ``cache_directory()`` reports where the libraries *are*; ``configure`` takes the directory
+    ``cache_directory()`` reports where the libraries *are*; ``PackConfig`` takes the directory
     the pack builds its layout *under*. Through 1.14 those were one path and feeding either back
     as the other was harmless. From 1.15 the pack appends
     ``tree-sitter-language-pack/v<release>/libs`` to whatever it is given, so a round trip
@@ -723,9 +767,7 @@ def test_configuring_the_pack_with_its_own_reported_directory_does_not_move_it()
 def test_the_default_survives_a_round_trip_through_an_override(tmp_path: Path) -> None:
     """Going back to the default has to actually go back to it.
 
-    An absent ``cache_dir`` means "keep whatever is in force" — checked against 1.14 when this
-    was written and still true on 1.15 — so the default is passed explicitly. It therefore has
-    to be a directory ``configure`` accepts rather than the one ``cache_directory`` reports.
+    Restoring the original root must preserve the layout the pack adds to it.
     """
     grammars.configure_pack(grammars.DECLARED_LANGUAGES)
     default = grammars.cache_directory()
