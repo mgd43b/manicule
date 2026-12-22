@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.40](https://github.com/mgd43b/manicule/compare/v0.2.39...v0.2.40) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump huggingface-hub ([#622](https://github.com/mgd43b/manicule/issues/622)) ([fd77353](https://github.com/mgd43b/manicule/commit/fd7735387a8af441877b6108a37ea274088933ec))
+* **deps:** bump the index-affecting-extraction group with 2 updates ([#623](https://github.com/mgd43b/manicule/issues/623)) ([e6df3e3](https://github.com/mgd43b/manicule/commit/e6df3e3f58728815486c42c1060907ee13baebad))
+* **deps:** bump the runtime group with 3 updates ([#625](https://github.com/mgd43b/manicule/issues/625)) ([0eebf16](https://github.com/mgd43b/manicule/commit/0eebf1695d776432702763d80d7a6d8cdda88780))
+* **deps:** bump transformers from 5.19.0 to 5.25.0 ([#626](https://github.com/mgd43b/manicule/issues/626)) ([e3a871e](https://github.com/mgd43b/manicule/commit/e3a871e571fd9607e3319d08640bb9bad77e746b))
+
 ## [0.2.39](https://github.com/mgd43b/manicule/compare/v0.2.38...v0.2.39) (2026-12-18)
 
 
