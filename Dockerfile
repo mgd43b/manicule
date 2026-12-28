@@ -46,7 +46,7 @@
 FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 # The language pack 2.1.1 wheels require glibc >= 2.38. Bookworm has 2.36, so uv
 # attempts a source build there. Keep the builder and runtime on the same libc.
-FROM python:3.14-slim-trixie AS deps
+FROM python:3.15-slim-trixie AS deps
 
 COPY --from=uv /uv /usr/local/bin/uv
 
@@ -293,7 +293,7 @@ assert not missing, f'vocabularies still missing after pre-seed: {missing}'"
 
 # --- the image ------------------------------------------------------------------------------
 
-FROM python:3.14-slim-trixie AS runtime
+FROM python:3.15-slim-trixie AS runtime
 
 LABEL org.opencontainers.image.title="manicule" \
       org.opencontainers.image.description="Self-hosted document search and answers, with citations that resolve." \
